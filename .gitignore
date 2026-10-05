@@ -1,4 +1,10 @@
+bin
+build
+compile*.json
 dist
-node_modules
-*.tgz
-*.ai
+lib
+# Codegen test artifacts
+*.rupa.gen.c
+
+.cache
+.rbot
