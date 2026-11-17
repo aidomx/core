@@ -45,6 +45,11 @@ int grammarParseStatement(Request *r, int *pos, int limit) {
   Token *t = r->tokens;
   while (*pos < limit && grammarIsWhitespace(t, *pos))
     (*pos)++;
+  /* `;` liar di awal statement: terminator sisa statement sebelumnya di
+   * baris yang sama (mis. `if x { ... }; print("y")`, atau `;;`). Lewati,
+   * jangan dilaporkan sebagai unexpected token. */
+  while (*pos < limit && t->data[*pos].type == SEMICOLON)
+    (*pos)++;
   if (*pos >= limit) return -1;
 
   int a = *pos, b = grammarLineEnd(t, a);

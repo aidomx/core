@@ -13,6 +13,14 @@ int grammarParsePrint(Request *r, int a, int b, int *pos) {
               : -1;
   int *as = NULL, n = (c >= 0) ? grammarParseArgs(r, o + 1, c, &as) : 0;
   int id = createPrint(r->node, as, n);
-  *pos = b;
+  /* Statement print berakhir di RPAREN, bukan di ujung baris: statement
+   * lain boleh menyusul di baris yang sama setelah `;` (split statement
+   * satu baris). Tanpa ini `print("a"); print("b")` memakan `print("b")`
+   * dan `print("x"); return 5` memakan return-nya. Bentuk tanpa kurung
+   * (fallback) tetap mengonsumsi sisa baris seperti perilaku lama. */
+  if (c >= 0)
+    *pos = c + 1;
+  else
+    *pos = b;
   return id;
 }
