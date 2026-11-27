@@ -1,10 +1,19 @@
-bin
-build
-compile*.json
-dist
-lib
+# Artifact
+./bin
+./build
+./compile_commands.json
+./dist
+./lib
+./modules
+./.satria
+
 # Codegen test artifacts
 *.rupa.gen.c
 
+# Cache
 .cache
-.rbot
+
+# Other
+*.bak
+*.orig
+*.rej
