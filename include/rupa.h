@@ -25,4 +25,4 @@
  * utilitas serta implementasi internal dapat diubah tanpa memengaruhi
  * antarmuka utama.
  */
-#include "../../library/intl.h"
+#include <intl.h>
