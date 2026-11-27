@@ -57,6 +57,7 @@ static void callHandler(Node *node, int handlerId, RuntimeEnv *env, Error *error
  *   4. Call loader(SUCCESS) → data replaces "loading..."
  */
 InterpreterResult interpretAsync(Node *node, int id, AstNode *ast, RuntimeEnv *env, Error *error) {
+  (void)id;
   if (!node || !ast || ast->type != NODE_ASYNC) return resultNormal(valueNull());
 
   /* Evaluate timeout if present */

@@ -275,7 +275,8 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
         continue;
       }
       /* # bukan diikuti hex valid: hard failure — token HASHTAG tidak
-       * pernah sah di rupa (komentar = // atau /* *\/), dan parser
+       * pernah sah di rupa (komentar = // atau blok slash-bintang), dan
+       * parser
        * diam-diam menelan token asing bila statement lain sukses
        * (trailing `x = 1 # zz`, `1 + # 2`). Tolak di lexer agar error
        * muncul di SEMUA pipeline: file, -e, REPL, dan blok. */

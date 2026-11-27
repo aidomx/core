@@ -341,18 +341,9 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
         /* Read-through string slot (design/str_memory.txt). */
         RuntimeValue ptr = machineGet(&frame, i->data.strslot_get.pointer);
         RuntimeValue out = valueNull();
-        bool fatal = false;
         if (ptr.type == VALUE_PTR && ptr.as.ptr)
           memoryStringSlotRead(ptr.as.ptr, &out, frame.error);
-        else if (frame.error && ptr.type != VALUE_NULL) {
-          addError(frame.error, (ErrorInfo){.code = "TypeError",
-                                            .message = "string slot read on non-handle",
-                                            .line = 0,
-                                            .row = 0,
-                                            .type = ERR_TYPE_MISMATCH});
-          machineHalt(&frame);
-        }
-        (void)fatal;
+        else out = ptr; /* bukan handle (mis. string biasa) — lewarkan apa adanya */
         if (i->result) machineSet(&frame, i->result, out);
         break;
       }

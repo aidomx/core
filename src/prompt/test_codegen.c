@@ -5,7 +5,8 @@
  * test_codegen.c — backend C test (`rupa test codegen`)
  *
  * Regression untuk jalur `rupa <file> -o` (codegen/c.c): setiap file
- * di tests/codegen/*.rp di-compile ke binary kecil via compileIR()
+ * di folder tests/codegen (pola *.rp) di-compile ke binary kecil via
+ * compileIR()
  * lalu binary dijalankan. Output stdout binary dibandingkan dengan
  * output eksekusi interpreter (run()) pada file yang sama — keduanya
  * HARUS identik (backend C wajib meniru semantik IR machine).

@@ -549,6 +549,7 @@ static RuntimeValue classBuildInstance(Node *node, AstNode *ast, RuntimeEnv *env
  * sejak deklarasi, bukan hasil pemakaian. */
 void classRunLifecycle(Node *node, RuntimeValue instance, RuntimeEnv *env,
                        Error *error, RuntimeValue args) {
+  (void)node;
   RuntimeValue created;
   if (!valueObjectGet(instance, "_created", &created) ||
       created.type != VALUE_STRING || !created.as.string)

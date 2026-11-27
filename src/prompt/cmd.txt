@@ -30,7 +30,7 @@ rupa list -g           List global installed modules
 rupa help              Show this help
 rupa help <topic>      Show topic: compiler, formatter, test,
                        project, module, repl
-rupa version           Show version
+rupa --version         Show version
 
 Shortcuts:
 

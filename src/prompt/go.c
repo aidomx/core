@@ -418,7 +418,8 @@ static const char *goFindEntry(const char *explicitPath) {
     snprintf(full, sizeof(full), "%s/%s", goProjectRoot(), candidates[i]);
     struct stat st;
     if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
-      snprintf(buf, sizeof(buf), "%s", full);
+      int n = snprintf(buf, sizeof(buf), "%s", full);
+      if (n < 0 || n >= (int)sizeof(buf)) return NULL; /* truncated */
       return buf;
     }
   }
@@ -484,10 +485,10 @@ static int goParseTargets(int argc, const char *argv[], int i, GoOptions *opt) {
     consumed = i;
   }
 
-  char buf[128];
-  snprintf(buf, sizeof(buf), "%s", list);
+  /* list sendiri writable dan tak dipakai lagi setelah ini — tokenize
+   * langsung; buf[128] lama malah memicu -Wformat-truncation. */
   char *save = NULL;
-  for (char *tok = strtok_r(buf, ",", &save); tok;
+  for (char *tok = strtok_r(list, ",", &save); tok;
        tok = strtok_r(NULL, ",", &save)) {
     if (!goAddTarget(opt, tok)) return -1;
   }

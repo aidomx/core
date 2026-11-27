@@ -83,19 +83,6 @@ int fmtNodeEndLine(Node *node, int id) {
   return end > 0 ? end : -1;
 }
 
-/*
- * Baris sumber AWAL member. NODE_MARKER mewarisi .line token statement
- * yang di-wrap (method decl) — bukan baris '@'-nya. Baris '@' = baris
- * node NAMA marker (parseAtom pada token LITERAL_ID setelah '@'), jadi
- * unwrap dulu bila perlu.
- */
-static int fmtMemberStartLine(Node *node, int id) {
-  if (!node || id < 0 || id >= node->length) return -1;
-  const AstNode *n = &node->ast[id];
-  if (n->type == NODE_MARKER && n->asClass.name >= 0 && n->asClass.name < node->length)
-    return node->ast[n->asClass.name].line;
-  return n->line;
-}
 
 /*
  * Pemisah antar member dalam body class/struct (design/new_class.txt):

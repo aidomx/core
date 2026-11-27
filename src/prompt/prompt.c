@@ -9,9 +9,10 @@
  * Format: ---name ... ---endname. Loader mencari file di:
  *   1. $RUPA_CMD
  *   2. ./src/prompt/cmd.txt
- *   3. <exe>/../src/prompt/cmd.txt   (run dev dari bin/)
- *   4. <exe>/cmd.txt                 (terpasang di samping binary)
- *   5. <exe>/../share/rupa/cmd.txt
+ *   3. ./core/src/prompt/cmd.txt    (workspace root)
+ *   4. <exe>/../core/src/prompt/cmd.txt (run dev dari bin/)
+ *   5. <exe>/cmd.txt                 (terpasang di samping binary)
+ *   6. <exe>/../share/rupa/cmd.txt
  */
 
 #define CMD_TXT_MAX (64 * 1024)
@@ -47,9 +48,12 @@ static bool cmdLoadText(char *buf, size_t n) {
   const char *env = getenv("RUPA_CMD");
   if (env && cmdReadFile(env, buf, n)) return true;
   if (cmdReadFile("src/prompt/cmd.txt", buf, n)) return true;
+  if (cmdReadFile("core/src/prompt/cmd.txt", buf, n)) return true;
   char base[1024];
   if (cmdExeDir(base, sizeof(base))) {
     char path[1200];
+    snprintf(path, sizeof(path), "%s/../core/src/prompt/cmd.txt", base);
+    if (cmdReadFile(path, buf, n)) return true;
     snprintf(path, sizeof(path), "%s/../src/prompt/cmd.txt", base);
     if (cmdReadFile(path, buf, n)) return true;
     snprintf(path, sizeof(path), "%s/cmd.txt", base);

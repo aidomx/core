@@ -556,10 +556,14 @@ static int runCC(const char *sourceC, const char *output) {
     return 1;
   }
 
-  char inc[4200], incDot[4200], lib[4200];
+  /* Runtime terbelah dua saling siklik: core (librupa) memanggil stdlib/
+   * builtins di bade dan sebaliknya — keduanya di-link dalam SATU group
+   * agar arsip saling mereferensikan simbol tetap terselesaikan. */
+  char inc[4200], incDot[4200], lib[4200], libB[4200];
   snprintf(inc, sizeof(inc), "-I%s/include", root);
   snprintf(incDot, sizeof(incDot), "-I%s", root);
   snprintf(lib, sizeof(lib), "%s/lib/librupa.a", root);
+  snprintf(libB, sizeof(libB), "%s/lib/libbade.a", root);
 
   /* RUPA_LIB menimpa default librupa.a (path absolut atau relatif cwd). */
   const char *libEnv = getenv("RUPA_LIB");
@@ -567,12 +571,17 @@ static int runCC(const char *sourceC, const char *output) {
 
   const char *cc = getenv("CC");
   if (!cc || !*cc) cc = "cc";
-  char qSource[1200], qLib[4400], qOutput[1200], cmd[8192];
+  char qSource[1200], qLib[4400], qLibB[4400], qOutput[1200], cmd[8192];
   shellQuote(qSource, sizeof(qSource), sourceC);
   shellQuote(qLib, sizeof(qLib), lib);
+  shellQuote(qLibB, sizeof(qLibB), libB);
   shellQuote(qOutput, sizeof(qOutput), output);
-  snprintf(cmd, sizeof(cmd), "%s -std=gnu11 %s %s %s %s -lm -lpthread -lssl -lcrypto -o %s", cc,
-           inc, incDot, qSource, qLib, qOutput);
+  int n = snprintf(cmd, sizeof(cmd),
+                   "%s -std=gnu11 %s %s %s -Wl,--start-group %s %s -Wl,--end-group "
+                   "-lm -lpthread -lssl -lcrypto -o %s",
+                   cc, inc, incDot, qSource, qLib, qLibB, qOutput);
+  /* baris command yang terpotong jadi command salah — gagalkan build */
+  if (n < 0 || n >= (int)sizeof(cmd)) return 1;
   return system(cmd) == 0 ? 0 : 1;
 }
 

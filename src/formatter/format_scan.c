@@ -177,7 +177,8 @@ bool fmtObjectHasComment(const char *src, size_t len, size_t open, size_t close)
     char nx = (i + 1 < len) ? src[i + 1] : 0;
 
     /* Deteksi komentar harus berjalan SEBELUM fmtLexStep menelan
-       state-nya: '#' dan '//' memicu lineComment, '/*' blockComment. */
+       state-nya: '#' dan '//' memicu lineComment, slash-bintang
+       memicu blockComment. */
     if (!s.str && !s.lineComment && !s.blockComment) {
       if (ch == '#') return true;
       if (ch == '/' && nx == '/') return true;

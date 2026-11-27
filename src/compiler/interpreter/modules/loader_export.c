@@ -17,6 +17,7 @@
  * Member whole module diambil via loadModuleFileError (rekursi loader).
  * Return VALUE_OBJECT berisi entries; pemanggil yang memutuskan cache. */
 RuntimeValue modBuildExportEntries(Node *node, int root, const char *module_path, Error *error) {
+  (void)module_path;
   struct RuntimeObjectEntry *entries = NULL;
   AstNode *prog = &node->ast[root];
   for (AstDeclaration *d = prog->program.declarations; d; d = d->next) {

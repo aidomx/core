@@ -14,7 +14,6 @@ static int findNewStart(History *h, int start, int end) {
 Input *addToInput(State *state) {
   if (!state) return NULL;
 
-  ReplState *repl = state->repl;
   History *h = state->history;
   Input *input = state->input;
 
