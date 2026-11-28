@@ -38,9 +38,12 @@ int grammarParseExpr(Request *r, int a, int b) {
 }
 
 int grammarParseExprBuild(Request *r, int a, int b) {
-  while (a < b && grammarIsWhitespace(r->tokens, a))
+  /* Komentar di ujung ekspresi (`o = {a: 1} // c`) bukan bagian ekspresi.
+   * Litertal object/array/arrow mencocokkan penutupnya sebagai token
+   * TERAKHIR, jadi COMMENT harus dibuang sebelum dispatch grammar. */
+  while (a < b && (grammarIsWhitespace(r->tokens, a) || r->tokens->data[a].type == COMMENT))
     a++;
-  while (b > a && grammarIsWhitespace(r->tokens, b - 1))
+  while (b > a && (grammarIsWhitespace(r->tokens, b - 1) || r->tokens->data[b - 1].type == COMMENT))
     b--;
   if (a >= b)
     return -1;

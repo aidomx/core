@@ -19,7 +19,11 @@ static bool parseComment(Token *t, const char *s, int *p, int end, int line) {
       pos++;
     *p = pos;
 
-    addDelim(t, c, NULL, line, start);
+    /* Komentar = SATU token COMMENT. Dulu ada addDelim('/') di sini,
+     * tapi token '/' itu terbaca parser sebagai operator pembagian:
+     * `x = 1 // c` diurai sebagai `x = 1 / <komentar>` → ekspresi
+     * gagal, lalu grammar komentar menelan seluruh statement sehingga
+     * `x = 1` hilang dari AST. Pemulaian komentar bukan operator. */
     char *str = substring(s, start + 2, pos);
     addToken(t, createDataToken(str, NULL, COMMENT, line, pos));
 
@@ -36,7 +40,6 @@ static bool parseComment(Token *t, const char *s, int *p, int end, int line) {
     while (*p < end - 1) {
       if (s[*p] == '*' && s[*p + 1] == '/') {
         (*p) += 2; /* advance past end marker */
-        addDelim(t, '/', NULL, line, start);
         char *str = substring(s, start, *p);
         addToken(t, createDataToken(str, NULL, COMMENT, line, *p));
         return true;
@@ -44,7 +47,6 @@ static bool parseComment(Token *t, const char *s, int *p, int end, int line) {
       (*p)++;
     }
     /* Unterminated block comment — consume to end of input */
-    addDelim(t, '/', NULL, line, start);
     char *str = substring(s, start, end);
     addToken(t, createDataToken(str, NULL, COMMENT, line, end));
     *p = end;

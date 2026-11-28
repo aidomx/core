@@ -123,13 +123,18 @@ int parseBinary(Request *req, int start, int end) {
   int minIndex = -1;
   int depth = 0;
 
+  /* Komentar bukan bagian ekspresi: `x = [1, 2] // c`. Lexer memancarkan
+   * token COMMENT tunggal, dan ia bisa menempel di ujung rentang (mis.
+   * literal `[]` harus tetap melihat `]` sebagai token terakhir). */
   while (start < end &&
-         (isToken(tokens, start, NEWLINE) || isToken(tokens, start, TAB))) {
+         (isToken(tokens, start, NEWLINE) || isToken(tokens, start, TAB) ||
+          isToken(tokens, start, COMMENT))) {
     start++;
   }
 
   while (end > start &&
-         (isToken(tokens, end - 1, NEWLINE) || isToken(tokens, end - 1, TAB))) {
+         (isToken(tokens, end - 1, NEWLINE) || isToken(tokens, end - 1, TAB) ||
+          isToken(tokens, end - 1, COMMENT))) {
     end--;
   }
 
