@@ -179,9 +179,20 @@ void fmtIf(Formatter *f, Node *node, int id) {
 
 void fmtLoop(Formatter *f, Node *node, int id) {
   AstNode *n = &node->ast[id];
-  fmtStr(f, n->loop.kind);
-  fmtSep(f);
-  fmtNode(f, node, n->loop.condition);
+  if (n->loop.iterName) {
+    /* for-in: `for c in chars { ... }` */
+    fmtStr(f, "for");
+    fmtSep(f);
+    fmtStr(f, n->loop.iterName);
+    fmtSep(f);
+    fmtStr(f, "in");
+    fmtSep(f);
+    fmtNode(f, node, n->loop.condition);
+  } else {
+    fmtStr(f, n->loop.kind);
+    fmtSep(f);
+    fmtNode(f, node, n->loop.condition);
+  }
   fmtSep(f);
   AstNode *body = (n->loop.body >= 0) ? &node->ast[n->loop.body] : NULL;
   if (body && body->type == NODE_BLOCK && body->block.length == 0 && !fmtKeepEmptyBlock(f)) {
@@ -206,7 +217,9 @@ void fmtLoop(Formatter *f, Node *node, int id) {
 
 void fmtFunctionDecl(Formatter *f, Node *node, int id) {
   AstNode *n = &node->ast[id];
-  fmtNode(f, node, n->function.name);
+  /* Anonymous (arrow) = name -1: tanpa nama, suffix `=>` sebelum body. */
+  bool anonymous = n->function.name < 0;
+  if (!anonymous) fmtNode(f, node, n->function.name);
   fmtChar(f, '(');
   for (int i = 0; i < n->function.paramLength; i++) {
     if (i > 0) fmtStr(f, ", ");
@@ -221,6 +234,7 @@ void fmtFunctionDecl(Formatter *f, Node *node, int id) {
       fmtStr(f, typeName);
     }
   }
+  if (anonymous) fmtStr(f, " =>");
   fmtSep(f);
   AstNode *body = n->function.body >= 0 ? &node->ast[n->function.body] : NULL;
   if (body && body->type == NODE_BLOCK && body->block.length == 0 && !fmtKeepEmptyBlock(f)) {

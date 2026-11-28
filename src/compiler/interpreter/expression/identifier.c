@@ -9,7 +9,7 @@ InterpreterResult interpretIdentifier(Node *node, AstNode *ast, RuntimeEnv *env,
 
   if (name && semGet(env, name, &value)) {
     /* Read-through string slot (design/str_memory.txt): variable
-     * dideklarasikan 'string' DAN membawa handle Contract string →
+     * dideklarasikan 'string' DAN membawa handle string (new String()) →
      * baca slot, bukan handle mentah. */
     if (value.type == VALUE_PTR && value.as.ptr) {
       RuntimeValue slot = valueNull();

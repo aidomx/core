@@ -43,6 +43,18 @@ int grammarParseModule(Request *r, int a, int b, int limit, int *pos) {
 
   /* Export */
   if (!strcmp(k, "export")) {
+    /* `export pub hello = "hello"` / `export pub f() {}` — deklarasi
+     * publik di bawah cap export. Setara dengan `pub hello = ...`:
+     * deklarasi itu sendiri yang menjadi export surface module. */
+    int p = a + 1;
+    while (p < b && grammarIsWhitespace(t, p)) p++;
+    if (p < b && t->data[p].type == KEYWORD && t->data[p].value &&
+        !strcmp(t->data[p].value, "pub")) {
+      int decl = grammarParseAssignment(r, p, b, pos);
+      if (decl == GRAMMAR_NO_MATCH) decl = grammarParseFunction(r, p, b, limit, pos);
+      if (decl != GRAMMAR_NO_MATCH) return decl;
+    }
+
     /* Policy block `-> { ... }` boleh multi-line: grammarLineEnd memotong
      * di newline, sehingga isi `{ ... }` di baris berikutnya keluar dari
      * range `b` dan lolos ke parser annotation (simtom: policy hilang,

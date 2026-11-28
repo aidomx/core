@@ -46,6 +46,12 @@ int grammarParseExprBuild(Request *r, int a, int b) {
     return -1;
   Token *t = r->tokens;
 
+  /* Arrow function harus dicek sebelum operator biner: `=>` bukan
+   * operator ekspresi biasa. */
+  int arrowId = grammarParseArrowFunction(r, a, b);
+  if (arrowId != GRAMMAR_NO_MATCH)
+    return arrowId;
+
   int asyncId = grammarParseAsyncExpr(r, a, b);
   if (asyncId != GRAMMAR_NO_MATCH)
     return asyncId;

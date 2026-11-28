@@ -4,6 +4,8 @@ InterpreterResult interpretForLoop(Node *node, AstNode *ast, RuntimeEnv *env,
                                    Error *error, RuntimeValue *last);
 InterpreterResult interpretRevLoop(Node *node, AstNode *ast, RuntimeEnv *env,
                                    Error *error, RuntimeValue *last);
+InterpreterResult interpretForInLoop(Node *node, AstNode *ast, RuntimeEnv *env,
+                                     Error *error, RuntimeValue *last);
 
 InterpreterResult interpretLoop(Node *node, AstNode *ast, RuntimeEnv *env,
                                 Error *error) {
@@ -11,6 +13,10 @@ InterpreterResult interpretLoop(Node *node, AstNode *ast, RuntimeEnv *env,
     return resultNormal(valueNull());
 
   RuntimeValue last = valueNull();
+
+  /* for-in: `for c in chars: ...` — iterasi elemen array. */
+  if (ast->loop.kind && !strcmp(ast->loop.kind, "forin"))
+    return interpretForInLoop(node, ast, env, error, &last);
 
   /* old_loop/mixed (design/next_loop.txt): `for i=0; i < 10: ...` /
    * `rev i=10; i > 0 { ... }` — init dieksekusi SEKALI sebelum loop;

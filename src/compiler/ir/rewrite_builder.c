@@ -185,20 +185,3 @@ const char *annotationTypeName(IRBuilder *b, int typeId) {
   return buffer;
 }
 
-/* Node value adalah panggilan `new Contract(...)`? (C-blok design
- * new_memory.txt — alokasi type-driven dari anotasi.) */
-bool memoryContractIsContract(Node *node, int valueId) {
-  if (!node || valueId < 0 || valueId >= node->length) return false;
-  AstNode *call = &node->ast[valueId];
-  if (call->type != NODE_CALL || call->call.length < 1) return false;
-  AstNode *callee = &node->ast[call->call.callee];
-  const char *fn = callee->type == NODE_IDENTIFIER   ? callee->identifier.name
-                   : callee->type == NODE_LITERAL_ID ? callee->string.value
-                                                     : NULL;
-  if (!fn || strcmp(fn, "new") != 0) return false;
-  AstNode *arg = &node->ast[call->call.args[0]];
-  const char *tname = arg->type == NODE_IDENTIFIER   ? arg->identifier.name
-                      : arg->type == NODE_LITERAL_ID ? arg->string.value
-                                                     : NULL;
-  return tname && !strcmp(tname, "Contract");
-}

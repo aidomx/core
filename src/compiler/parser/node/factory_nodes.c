@@ -218,6 +218,19 @@ int createLoopInit(Node *root, const char *kind, int init, int condition,
   n.loop.init = init;
   n.loop.condition = condition;
   n.loop.body = body;
+  n.loop.iterName = NULL;
+  return createAst(root, n);
+}
+
+/* `for c in chars: ...` — binding per elemen (iterName) + ekspresi
+ * iterable (condition, sejajar field yang dipakai loop lain). */
+int createLoopIn(Node *root, const char *iterName, int iterable, int body) {
+  AstNode n = {.type = NODE_LOOP};
+  n.loop.kind = gcdup("forin");
+  n.loop.init = -1;
+  n.loop.condition = iterable;
+  n.loop.body = body;
+  n.loop.iterName = iterName ? gcdup(iterName) : NULL;
   return createAst(root, n);
 }
 

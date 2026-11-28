@@ -143,13 +143,25 @@ static InterpreterResult interpretModImport(Node *n, int id, RuntimeEnv *e, Erro
       return resultNormal(valueNull());
     }
     /* ie.txt import #1: member kalau ada, selain itu whole module =
-     * namespace. Aturan seragam yang sama dengan bentuk `from`. */
-    RuntimeValue fn_val;
+     * namespace. Aturan seragam yang sama dengan bentuk `from`. Default
+     * private: member non-pub hanya bisa diimpor dari package yang sama. */
     const char *bindName = ben->key ? ben->key : ben->name;
-    if (valueObjectGet(mv, ben->name, &fn_val))
+    if (modObjectIsPrivate(mv, ben->name) && !modObjectInternal(mv, g_source_file_path)) {
+      addImportError(x, IMP_LOC,
+                     "'%s' is private and cannot be imported from '%s' — add `pub` in the module",
+                     ben->name, barePath);
+      return resultNormal(valueNull());
+    }
+    RuntimeValue fn_val;
+    if (modObjectLookup(mv, ben->name, &fn_val))
       modBind(e, bindName, fn_val);
-    else
-      modBind(e, bindName, mv);
+    else if (modObjectPublicCount(mv) == 0) {
+      addImportError(x, IMP_LOC,
+                     "Module '%s' does not export anything — mark declarations with `pub`",
+                     barePath);
+      return resultNormal(valueNull());
+    } else
+      modBind(e, bindName, modValueForCaller(mv, g_source_file_path));
     return resultNormal(valueNull());
   }
 
@@ -210,13 +222,31 @@ static InterpreterResult interpretModImport(Node *n, int id, RuntimeEnv *e, Erro
             x, IMP_LOC, "Module '%s' not found, empty, or does not export anything", mod->source);
         continue;
       }
+      if (modObjectPublicCount(whole) == 0) {
+        addImportError(
+            x, IMP_LOC,
+            "Module '%s' does not export anything — mark declarations with `pub`", mod->source);
+        continue;
+      }
       if (en->key) {
-        /* `* as x` → bind whole module object */
-        modBind(e, en->key, whole);
+        /* `* as x` → bind whole module object (view sesuai pemanggil) */
+        modBind(e, en->key, modValueForCaller(whole, g_source_file_path));
       } else {
-        /* `*` tanpa alias → flatten (publik, pola komposisi) */
-        for (struct RuntimeObjectEntry *fe = whole.as.object.entries; fe; fe = fe->next)
-          semSet(e, fe->key, fe->value);
+        /* `*` tanpa alias → flatten surface publik. Member private hanya
+         * ikut bila importer berada di package yang sama. */
+        bool internal = modObjectInternal(whole, g_source_file_path);
+        for (struct RuntimeObjectEntry *fe = whole.as.object.entries; fe; fe = fe->next) {
+          if (!fe->key || !fe->key[0] || !strncmp(fe->key, "__", 2) ||
+              !strcmp(fe->key, "_private") || !strcmp(fe->key, "_imports") ||
+              !strcmp(fe->key, "_class") || !strcmp(fe->key, "_created"))
+            continue;
+          RuntimeValue v = fe->value;
+          if (v.type == VALUE_NULL && modObjectIsPrivate(whole, fe->key)) {
+            if (!internal) continue;
+            modObjectLookup(whole, fe->key, &v);
+          }
+          semSet(e, fe->key, v);
+        }
       }
       continue;
     }
@@ -237,30 +267,24 @@ static InterpreterResult interpretModImport(Node *n, int id, RuntimeEnv *e, Erro
       continue;
     }
 
+    /* Default private: member non-pub ditolak saat import dari luar
+     * package, bukan bind null yang gagal sebagai TypeError saat dipanggil. */
+    if (modObjectIsPrivate(mv, en->name) && !modObjectInternal(mv, g_source_file_path)) {
+      addImportError(x, IMP_LOC,
+                     "'%s' is private and cannot be imported from '%s' — add `pub` in the module",
+                     en->name, mod->source);
+      continue;
+    }
+
     RuntimeValue fn_val;
-    if (valueObjectGet(mv, en->name, &fn_val)) {
-      /* Member private (mode pub: null + tercatat di _private) TIDAK
-       * boleh di-import — tolak saat import dengan PrivateError, bukan
-       * bind null yang gagal sebagai TypeError saat dipanggil. */
-      if (fn_val.type == VALUE_NULL) {
-        RuntimeValue priv;
-        if (valueObjectGet(mv, "_private", &priv) && priv.type == VALUE_OBJECT) {
-          RuntimeValue found;
-          if (valueObjectGet(priv, en->name, &found)) {
-            addImportError(x, IMP_LOC,
-                           "'%s' is private and cannot be imported from '%s'", en->name,
-                           mod->source);
-            continue;
-          }
-        }
-      }
+    if (modObjectLookup(mv, en->name, &fn_val)) {
       modBind(e, bindName, fn_val);
     } else if (mod->entryCount == 1 && modSourceResolvesLeaf(mod->source)) {
       /* ie.txt import #4: single entry tanpa member yang cocok otomatis
        * menjadi namespace (whole module). Hanya untuk leaf sungguhan —
        * path yang di-resolve loader ke parent index (tree nav #5) wajib
        * menemukan member di sana. */
-      modBind(e, bindName, mv);
+      modBind(e, bindName, modValueForCaller(mv, g_source_file_path));
     } else {
       addImportError(x, IMP_LOC, "Member '%s' not found in module '%s'", pathStr, mod->source);
     }
@@ -325,12 +349,17 @@ static void computeExportBindings(RuntimeEnv *env, struct AstMod *mod,
   RuntimeValue mv = modLoadSource(mod->source, error);
   if (mv.type != VALUE_OBJECT) return;
 
+  /* Cap export: nilai privat source diterbitkan kembali sebagai member
+   * nyata (design: default private hanya membatasi import langsung). */
+  RuntimeValue published = modPublishObject(mv);
+
   /* Leading star: `export * from ./X` — ekspor seluruh member source
    * (bentuk kanonik design/import_export.txt). Entry bernama kosong. */
   if (mod->entryCount == 1 && !mod->entries[0].key && mod->entries[0].type == MOD_WILD &&
       mod->entries[0].name && mod->entries[0].name[0] == '\0') {
     /* Policy private tetap ditegakkan pada hasil flatten. */
-    RuntimeValue src = (mod->policyCount > 0 && mod->policies) ? modFilterPolicies(mod, mv) : mv;
+    RuntimeValue src =
+        (mod->policyCount > 0 && mod->policies) ? modFilterPolicies(mod, published) : published;
     if (src.type == VALUE_OBJECT) {
       for (struct RuntimeObjectEntry *fe = src.as.object.entries; fe; fe = fe->next)
         modAppendEntry(out, fe->key, fe->value);
@@ -350,7 +379,7 @@ static void computeExportBindings(RuntimeEnv *env, struct AstMod *mod,
     const char *ns = mod->entries[0].name;
     if (ns) {
       RuntimeValue member;
-      if (valueObjectGet(mv, ns, &member)) {
+      if (modObjectLookup(mv, ns, &member)) {
         modAppendEntry(out, ns, member);
         return;
       }
@@ -363,7 +392,9 @@ static void computeExportBindings(RuntimeEnv *env, struct AstMod *mod,
                        ns, mod->source);
         return;
       }
-      RuntimeValue obj = (mod->policyCount > 0 && mod->policies) ? modFilterPolicies(mod, mv) : mv;
+      RuntimeValue obj = (mod->policyCount > 0 && mod->policies)
+                             ? modFilterPolicies(mod, published)
+                             : published;
       modAppendEntry(out, ns, obj);
     }
     return;
@@ -374,7 +405,7 @@ static void computeExportBindings(RuntimeEnv *env, struct AstMod *mod,
     AstModEntry *en = &mod->entries[i];
     if (!en->name) continue;
     RuntimeValue item;
-    if (valueObjectGet(mv, en->name, &item)) {
+    if (modObjectLookup(mv, en->name, &item)) {
       modAppendEntry(out, en->key ? en->key : en->name, item);
     } else if (tree_nav) {
       addImportError(error, 0, 0,
@@ -402,8 +433,11 @@ static void interpretModExport(Node *n, int id, RuntimeEnv *e, Error *x) {
   struct AstMod *mod = &n->ast[id].mod;
   struct RuntimeObjectEntry *out = NULL;
   computeExportBindings(e, mod, &out, x);
-  for (struct RuntimeObjectEntry *o = out; o; o = o->next)
+  for (struct RuntimeObjectEntry *o = out; o; o = o->next) {
     semSet(e, o->key, o->value);
+    /* Cap export: binding hasil export adalah surface publik module. */
+    semMarkPub(e, o->key);
+  }
   freeBindingList(out);
 }
 
@@ -467,6 +501,8 @@ static bool interpretModNamespace(Node *n, int id, RuntimeEnv *e, Error *x) {
   }
 
   semSet(e, nsName, valueObject(merged));
+  /* Namespace = export surface: nama namespace-nya publik di module ini. */
+  semMarkPub(e, nsName);
   return hadError;
 }
 

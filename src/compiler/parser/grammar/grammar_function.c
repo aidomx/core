@@ -50,10 +50,21 @@ int grammarParseFunction(Request *r, int a, int b, int limit, int *pos) {
          * sebagai argumen call-statement terparse Annotation. */
         int sep = -1;
         int qDepth = 0;
+        int nest = 0; /* kurung/kurawal bersarang: colon di dalamnya bukan separator */
         for (int q = start; q < j; q++) {
-          if (t->data[q].type == QUESTION_MARK) {
+          TokenType qt = t->data[q].type;
+          if (qt == LPAREN || qt == LBLOCK || qt == LBRACE) {
+            nest++;
+            continue;
+          }
+          if (qt == RPAREN || qt == RBLOCK || qt == RBRACE) {
+            if (nest > 0) nest--;
+            continue;
+          }
+          if (nest > 0) continue;
+          if (qt == QUESTION_MARK) {
             qDepth++;
-          } else if (t->data[q].type == COLON) {
+          } else if (qt == COLON) {
             if (qDepth == 0) {
               sep = q;
               break;

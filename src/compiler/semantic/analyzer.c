@@ -458,7 +458,7 @@ bool analyzerStructSizeOf(const char *name, int *outSize) {
 /* ===== Member access pada handle ptr (design/new_memory.txt, C3) =====
  * Layout C-style: field diselaskan pada alignment-nya, total size
  * kelipatan alignment terbesar — identik dengan analyzerStructSizeOf
- * yang dipakai new/Contract untuk alokasi. */
+ * yang dipakai new T() untuk alokasi. */
 
 /* Offset byte + tipe field dalam struct terdaftar — walk layout DENGAN
  * padding C-style, identik dengan analyzerStructSizeOf (setiap field

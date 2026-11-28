@@ -32,6 +32,9 @@ typedef struct {
   FILE *fp;
   ValueList temps;
   FunctionList functions;
+  Node *ast;
+  const char *sourcePath;
+  bool usesInterp;
   bool unsupported;
   char reason[256];
 } CGen;
@@ -115,6 +118,7 @@ static void collectInstruction(CGen *g, IRInstruction *i) {
   case IR_UNBIND:
     collectValue(g, i->data.unbind.target); collectValue(g, i->data.unbind.condition); break;
   case IR_MARK_PUB: collectValue(g, i->data.mark_pub.target); break;
+  case IR_INTERP: g->usesInterp = true; break;
   default: break;
   }
 }
@@ -156,6 +160,387 @@ static void ident(FILE *fp, const char *name) {
   if (!(isalpha((unsigned char)name[0]) || name[0] == '_')) fputc('_', fp);
   for (const unsigned char *p = (const unsigned char *)name; *p; p++)
     fputc(isalnum(*p) || *p == '_' ? *p : '_', fp);
+}
+
+/* ==================== Embedded AST ==================== */
+/* IR_INTERP mengevaluasi node AST lewat interpretNode(). Binary hasil
+ * compile tidak lagi punya Node sumber, jadi AST ikut di-emit sebagai
+ * builder C yang mengalokasikan Node/AstNode via GC saat startup.
+ * Semua field union yang dipakai interpreter disalin; token sengaja
+ * NULL (tidak dibaca runtime, line/row sudah tersimpan di node). */
+
+static void emitAstString(FILE *fp, int id, const char *member, const char *value) {
+  if (!value) {
+    fprintf(fp, "  n->ast[%d].%s = NULL;\n", id, member);
+    return;
+  }
+  fprintf(fp, "  n->ast[%d].%s = gcstrdup(", id, member);
+  cstr(fp, value);
+  fputs(");\n", fp);
+}
+
+static void emitAstInts(FILE *fp, int id, const char *member, const int *items,
+                        int length) {
+  if (!items || length <= 0) {
+    fprintf(fp, "  n->ast[%d].%s = NULL;\n", id, member);
+    return;
+  }
+  fprintf(fp, "  { int *p = gccalloc(%d, sizeof(int));", length);
+  for (int i = 0; i < length; i++) fprintf(fp, " p[%d] = %d;", i, items[i]);
+  fprintf(fp, " n->ast[%d].%s = p; }\n", id, member);
+}
+
+static void emitAstDeclList(FILE *fp, int id, const char *member,
+                            AstDeclaration *list) {
+  int count = 0;
+  for (AstDeclaration *d = list; d; d = d->next) count++;
+  if (count == 0) {
+    fprintf(fp, "  n->ast[%d].%s = NULL;\n", id, member);
+    return;
+  }
+  fprintf(fp, "  { AstDeclaration *p = gccalloc(%d, sizeof(AstDeclaration));",
+          count);
+  int i = 0;
+  for (AstDeclaration *d = list; d; d = d->next, i++) {
+    fprintf(fp, " p[%d].nodeId = %d;", i, d->nodeId);
+    if (d->next) fprintf(fp, " p[%d].next = &p[%d];", i, i + 1);
+    else fprintf(fp, " p[%d].next = NULL;", i);
+  }
+  fprintf(fp, " n->ast[%d].%s = p; }\n", id, member);
+}
+
+/* Rantai childrens AstModEntry (a.create → a -> create). */
+static void emitAstModChain(FILE *fp, const char *var, AstModEntry *list) {
+  int count = 0;
+  for (AstModEntry *e = list; e; e = e->childrens) count++;
+  if (count == 0) {
+    fprintf(fp, " %s = NULL;", var);
+    return;
+  }
+  fprintf(fp, " { AstModEntry *c = gccalloc(%d, sizeof(AstModEntry));", count);
+  int i = 0;
+  for (AstModEntry *e = list; e; e = e->childrens, i++) {
+    fprintf(fp, " c[%d].type = %d;", i, (int)e->type);
+    if (e->name) {
+      fprintf(fp, " c[%d].name = gcstrdup(", i);
+      cstr(fp, e->name);
+      fputs(");", fp);
+    } else fprintf(fp, " c[%d].name = NULL;", i);
+    if (e->key) {
+      fprintf(fp, " c[%d].key = gcstrdup(", i);
+      cstr(fp, e->key);
+      fputs(");", fp);
+    } else fprintf(fp, " c[%d].key = NULL;", i);
+    if (e->value) {
+      fprintf(fp, " c[%d].value = gcstrdup(", i);
+      cstr(fp, e->value);
+      fputs(");", fp);
+    } else fprintf(fp, " c[%d].value = NULL;", i);
+    if (e->childrens) fprintf(fp, " c[%d].childrens = &c[%d];", i, i + 1);
+    else fprintf(fp, " c[%d].childrens = NULL;", i);
+  }
+  fprintf(fp, " %s = c; }", var);
+}
+
+static void emitAstModEntries(FILE *fp, int id, const char *member,
+                              AstModEntry *entries, int count) {
+  if (!entries || count <= 0) {
+    fprintf(fp, "  n->ast[%d].%s = NULL;\n", id, member);
+    return;
+  }
+  fprintf(fp, "  { AstModEntry *p = gccalloc(%d, sizeof(AstModEntry));", count);
+  for (int i = 0; i < count; i++) {
+    AstModEntry *e = &entries[i];
+    fprintf(fp, " p[%d].type = %d;", i, (int)e->type);
+    if (e->name) {
+      fprintf(fp, " p[%d].name = gcstrdup(", i);
+      cstr(fp, e->name);
+      fputs(");", fp);
+    } else fprintf(fp, " p[%d].name = NULL;", i);
+    if (e->key) {
+      fprintf(fp, " p[%d].key = gcstrdup(", i);
+      cstr(fp, e->key);
+      fputs(");", fp);
+    } else fprintf(fp, " p[%d].key = NULL;", i);
+    if (e->value) {
+      fprintf(fp, " p[%d].value = gcstrdup(", i);
+      cstr(fp, e->value);
+      fputs(");", fp);
+    } else fprintf(fp, " p[%d].value = NULL;", i);
+    char var[64];
+    snprintf(var, sizeof(var), "p[%d].childrens", i);
+    emitAstModChain(fp, var, e->childrens);
+  }
+  fprintf(fp, " n->ast[%d].%s = p; }\n", id, member);
+}
+
+static void emitAstObjectEntries(FILE *fp, int id, const char *member,
+                                 struct AstObjectEntry *entries, int length) {
+  if (!entries || length <= 0) {
+    fprintf(fp, "  n->ast[%d].%s = NULL;\n", id, member);
+    return;
+  }
+  fprintf(fp, "  { struct AstObjectEntry *p = gccalloc(%d, sizeof(struct AstObjectEntry));",
+          length);
+  for (int i = 0; i < length; i++)
+    fprintf(fp, " p[%d].key = %d; p[%d].value = %d;", i, entries[i].key, i,
+            entries[i].value);
+  fprintf(fp, " n->ast[%d].%s = p; }\n", id, member);
+}
+
+static void emitAstCaseEntries(FILE *fp, int id, const char *member,
+                               struct AstCaseEntry *entries, int length) {
+  if (!entries || length <= 0) {
+    fprintf(fp, "  n->ast[%d].%s = NULL;\n", id, member);
+    return;
+  }
+  fprintf(fp, "  { struct AstCaseEntry *p = gccalloc(%d, sizeof(struct AstCaseEntry));",
+          length);
+  for (int i = 0; i < length; i++)
+    fprintf(fp,
+            " p[%d].pattern = %d; p[%d].body = %d; p[%d].wildcard = %s;", i,
+            entries[i].pattern, i, entries[i].body, i,
+            entries[i].wildcard ? "true" : "false");
+  fprintf(fp, " n->ast[%d].%s = p; }\n", id, member);
+}
+
+static void emitAstNode(FILE *fp, int id, AstNode *a) {
+  fprintf(fp, "  n->ast[%d].type = %d;\n", id, (int)a->type);
+  fprintf(fp, "  n->ast[%d].line = %d;\n", id, a->line);
+  fprintf(fp, "  n->ast[%d].row = %d;\n", id, a->row);
+
+  switch (a->type) {
+  case NODE_ASSIGN:
+    fprintf(fp, "  n->ast[%d].assign.target = %d;\n", id, a->assign.target);
+    fprintf(fp, "  n->ast[%d].assign.type = %d;\n", id, a->assign.type);
+    fprintf(fp, "  n->ast[%d].assign.value = %d;\n", id, a->assign.value);
+    fprintf(fp, "  n->ast[%d].assign.isConst = %s;\n", id,
+            a->assign.isConst ? "true" : "false");
+    fprintf(fp, "  n->ast[%d].assign.isPub = %s;\n", id,
+            a->assign.isPub ? "true" : "false");
+    break;
+  case NODE_BOOLEAN:
+    fprintf(fp, "  n->ast[%d].boolean.value = %s;\n", id,
+            a->boolean.value ? "true" : "false");
+    break;
+  case NODE_BINARY:
+    fprintf(fp, "  n->ast[%d].binary.type = %d;\n", id, (int)a->binary.type);
+    emitAstString(fp, id, "binary.op", a->binary.op);
+    fprintf(fp, "  n->ast[%d].binary.left = %d;\n", id, a->binary.left);
+    fprintf(fp, "  n->ast[%d].binary.right = %d;\n", id, a->binary.right);
+    break;
+  case NODE_DECIMAL:
+    emitAstString(fp, id, "decimal.lexeme", a->decimal.lexeme);
+    fprintf(fp, "  n->ast[%d].decimal.value = %.17g;\n", id, a->decimal.value);
+    break;
+  case NODE_IDENTIFIER:
+    emitAstString(fp, id, "identifier.name", a->identifier.name);
+    break;
+  case NODE_LITERAL_ID:
+  case NODE_STRING:
+  case NODE_NULLABLE:
+    fprintf(fp, "  n->ast[%d].string.type = %d;\n", id, (int)a->string.type);
+    emitAstString(fp, id, "string.value", a->string.value);
+    break;
+  case NODE_NUMBER:
+    fprintf(fp, "  n->ast[%d].number.value = %lldLL;\n", id,
+            (long long)a->number.value);
+    break;
+  case NODE_PROGRAM:
+    emitAstDeclList(fp, id, "program.declarations", a->program.declarations);
+    break;
+  case NODE_RETURN:
+    fprintf(fp, "  n->ast[%d].asReturn.expression = %d;\n", id,
+            a->asReturn.expression);
+    fprintf(fp, "  n->ast[%d].asReturn.explicitReturn = %s;\n", id,
+            a->asReturn.explicitReturn ? "true" : "false");
+    break;
+  case NODE_SUBSCRIPT:
+    fprintf(fp, "  n->ast[%d].subscript.posId = %d;\n", id,
+            a->subscript.posId);
+    fprintf(fp, "  n->ast[%d].subscript.index = %d;\n", id,
+            a->subscript.index);
+    break;
+  case NODE_ARRAY:
+    emitAstInts(fp, id, "array.elements", a->array.elements, a->array.length);
+    fprintf(fp, "  n->ast[%d].array.length = %d;\n", id, a->array.length);
+    break;
+  case NODE_ARRAY_TYPE:
+    fprintf(fp, "  n->ast[%d].arrayType.elementType = %d;\n", id,
+            a->arrayType.elementType);
+    break;
+  case NODE_CALL:
+    fprintf(fp, "  n->ast[%d].call.callee = %d;\n", id, a->call.callee);
+    emitAstInts(fp, id, "call.args", a->call.args, a->call.length);
+    fprintf(fp, "  n->ast[%d].call.length = %d;\n", id, a->call.length);
+    break;
+  case NODE_PRINT:
+    emitAstInts(fp, id, "print.args", a->print.args, a->print.length);
+    fprintf(fp, "  n->ast[%d].print.length = %d;\n", id, a->print.length);
+    break;
+  case NODE_BLOCK:
+    emitAstInts(fp, id, "block.statements", a->block.statements,
+                a->block.length);
+    fprintf(fp, "  n->ast[%d].block.length = %d;\n", id, a->block.length);
+    break;
+  case NODE_IF:
+  case NODE_ELSEIF:
+    fprintf(fp, "  n->ast[%d].asIf.condition = %d;\n", id, a->asIf.condition);
+    fprintf(fp, "  n->ast[%d].asIf.thenBlock = %d;\n", id, a->asIf.thenBlock);
+    fprintf(fp, "  n->ast[%d].asIf.elseBlock = %d;\n", id, a->asIf.elseBlock);
+    fprintf(fp, "  n->ast[%d].asIf.isBlock = %s;\n", id,
+            a->asIf.isBlock ? "true" : "false");
+    break;
+  case NODE_LOOP:
+    emitAstString(fp, id, "loop.kind", a->loop.kind);
+    fprintf(fp, "  n->ast[%d].loop.condition = %d;\n", id, a->loop.condition);
+    fprintf(fp, "  n->ast[%d].loop.body = %d;\n", id, a->loop.body);
+    fprintf(fp, "  n->ast[%d].loop.init = %d;\n", id, a->loop.init);
+    emitAstString(fp, id, "loop.iterName", a->loop.iterName);
+    break;
+  case NODE_FUNCTION_DECL:
+  case NODE_FUNCTION:
+    fprintf(fp, "  n->ast[%d].function.name = %d;\n", id, a->function.name);
+    emitAstInts(fp, id, "function.params", a->function.params,
+                a->function.paramLength);
+    fprintf(fp, "  n->ast[%d].function.paramLength = %d;\n", id,
+            a->function.paramLength);
+    fprintf(fp, "  n->ast[%d].function.body = %d;\n", id, a->function.body);
+    fprintf(fp, "  n->ast[%d].function.returnType = %d;\n", id,
+            a->function.returnType);
+    fprintf(fp, "  n->ast[%d].function.isPub = %s;\n", id,
+            a->function.isPub ? "true" : "false");
+    break;
+  case NODE_STRUCT_DECL:
+    fprintf(fp, "  n->ast[%d].asStruct.name = %d;\n", id, a->asStruct.name);
+    fprintf(fp, "  n->ast[%d].asStruct.body = %d;\n", id, a->asStruct.body);
+    break;
+  case NODE_ENUM_DECL:
+    fprintf(fp, "  n->ast[%d].asEnum.name = %d;\n", id, a->asEnum.name);
+    fprintf(fp, "  n->ast[%d].asEnum.body = %d;\n", id, a->asEnum.body);
+    break;
+  case NODE_CLASS_DECL:
+  case NODE_MARKER:
+    fprintf(fp, "  n->ast[%d].asClass.name = %d;\n", id, a->asClass.name);
+    fprintf(fp, "  n->ast[%d].asClass.type = %d;\n", id, a->asClass.type);
+    fprintf(fp, "  n->ast[%d].asClass.body = %d;\n", id, a->asClass.body);
+    fprintf(fp, "  n->ast[%d].asClass.parent = %d;\n", id, a->asClass.parent);
+    break;
+  case NODE_ANNOTATION:
+    fprintf(fp, "  n->ast[%d].annotation.name = %d;\n", id,
+            a->annotation.name);
+    fprintf(fp, "  n->ast[%d].annotation.type = %d;\n", id,
+            a->annotation.type);
+    fprintf(fp, "  n->ast[%d].annotation.value = %d;\n", id,
+            a->annotation.value);
+    break;
+  case NODE_EXTENDS:
+    fprintf(fp, "  n->ast[%d].module.value = %d;\n", id, a->module.value);
+    fprintf(fp, "  n->ast[%d].module.name = %d;\n", id, a->module.name);
+    break;
+  case NODE_OBJECT:
+    emitAstObjectEntries(fp, id, "object.entries", a->object.entries,
+                         a->object.length);
+    fprintf(fp, "  n->ast[%d].object.length = %d;\n", id, a->object.length);
+    break;
+  case NODE_ASYNC:
+    fprintf(fp, "  n->ast[%d].async.request = %d;\n", id, a->async.request);
+    fprintf(fp, "  n->ast[%d].async.handler = %d;\n", id, a->async.handler);
+    fprintf(fp, "  n->ast[%d].async.timeout = %d;\n", id, a->async.timeout);
+    fprintf(fp, "  n->ast[%d].async.loaderId = %d;\n", id, a->async.loaderId);
+    fprintf(fp, "  n->ast[%d].async.timeoutId = %d;\n", id,
+            a->async.timeoutId);
+    break;
+  case NODE_AWAIT:
+    fprintf(fp, "  n->ast[%d].await.expression = %d;\n", id,
+            a->await.expression);
+    break;
+  case NODE_MEMBER:
+    fprintf(fp, "  n->ast[%d].member.object = %d;\n", id, a->member.object);
+    fprintf(fp, "  n->ast[%d].member.member = %d;\n", id, a->member.member);
+    break;
+  case NODE_CASE:
+    fprintf(fp, "  n->ast[%d].asCase.subject = %d;\n", id, a->asCase.subject);
+    emitAstCaseEntries(fp, id, "asCase.entries", a->asCase.entries,
+                       a->asCase.length);
+    fprintf(fp, "  n->ast[%d].asCase.length = %d;\n", id, a->asCase.length);
+    break;
+  case NODE_MEMBER_ASSIGN:
+    fprintf(fp, "  n->ast[%d].memberAssign.target = %d;\n", id,
+            a->memberAssign.target);
+    fprintf(fp, "  n->ast[%d].memberAssign.value = %d;\n", id,
+            a->memberAssign.value);
+    break;
+  case NODE_STRING_INTERP:
+    emitAstInts(fp, id, "stringInterp.parts", a->stringInterp.parts,
+                a->stringInterp.length);
+    fprintf(fp, "  n->ast[%d].stringInterp.length = %d;\n", id,
+            a->stringInterp.length);
+    break;
+  case NODE_COMMENT:
+  case NODE_INLINE_COMMENT:
+  case NODE_BLOCK_COMMENT:
+    fprintf(fp, "  n->ast[%d].asComment.type = %d;\n", id,
+            a->asComment.type);
+    emitAstString(fp, id, "asComment.value", a->asComment.value);
+    break;
+  case NODE_MOD:
+    fprintf(fp, "  n->ast[%d].mod.type = %d;\n", id, (int)a->mod.type);
+    emitAstModEntries(fp, id, "mod.entries", a->mod.entries,
+                      a->mod.entryCount);
+    fprintf(fp, "  n->ast[%d].mod.entryCount = %d;\n", id, a->mod.entryCount);
+    emitAstString(fp, id, "mod.source", a->mod.source);
+    emitAstString(fp, id, "mod.sourceAlias", a->mod.sourceAlias);
+    emitAstModEntries(fp, id, "mod.policies", a->mod.policies,
+                      a->mod.policyCount);
+    fprintf(fp, "  n->ast[%d].mod.policyCount = %d;\n", id,
+            a->mod.policyCount);
+    fprintf(fp, "  n->ast[%d].mod.body = %d;\n", id, a->mod.body);
+    fprintf(fp, "  n->ast[%d].mod.bare = %s;\n", id,
+            a->mod.bare ? "true" : "false");
+    break;
+  case NODE_CONDITIONAL_ASSIGN:
+    fprintf(fp, "  n->ast[%d].conditionalAssign.target = %d;\n", id,
+            a->conditionalAssign.target);
+    fprintf(fp, "  n->ast[%d].conditionalAssign.value = %d;\n", id,
+            a->conditionalAssign.value);
+    break;
+  case NODE_THEN:
+    fprintf(fp, "  n->ast[%d].then.condition = %d;\n", id, a->then.condition);
+    fprintf(fp, "  n->ast[%d].then.result = %d;\n", id, a->then.result);
+    break;
+  case NODE_FALLBACK:
+    fprintf(fp, "  n->ast[%d].fallback.primary = %d;\n", id,
+            a->fallback.primary);
+    fprintf(fp, "  n->ast[%d].fallback.fallback = %d;\n", id,
+            a->fallback.fallback);
+    break;
+  case NODE_UPDATE:
+    fprintf(fp, "  n->ast[%d].update.target = %d;\n", id, a->update.target);
+    emitAstString(fp, id, "update.op", a->update.op);
+    fprintf(fp, "  n->ast[%d].update.prefix = %s;\n", id,
+            a->update.prefix ? "true" : "false");
+    fprintf(fp, "  n->ast[%d].update.value = %d;\n", id, a->update.value);
+    break;
+  default:
+    break;
+  }
+}
+
+static void emitAstBuilder(CGen *g) {
+  FILE *fp = g->fp;
+  Node *ast = g->ast;
+  fputs("static Node *g_rupa_ast = NULL;\n", fp);
+  if (!ast || ast->length <= 0) return;
+  fputs("static Node *rupa_build_ast(void) {\n", fp);
+  fputs("  Node *n = gccalloc(1, sizeof(Node));\n", fp);
+  fputs("  if (!n) return NULL;\n", fp);
+  fprintf(fp, "  n->capacity = %d;\n", ast->length);
+  fprintf(fp, "  n->length = %d;\n", ast->length);
+  fprintf(fp, "  n->ast = gccalloc(%d, sizeof(AstNode));\n", ast->length);
+  fputs("  if (!n->ast) return NULL;\n", fp);
+  for (int i = 0; i < ast->length; i++) emitAstNode(fp, i, &ast->ast[i]);
+  fputs("  return n;\n}\n\n", fp);
 }
 
 static const char *opString(IROpcode op) {
@@ -234,7 +619,16 @@ static void emitInstruction(CGen *g, IRInstruction *i, const char *env, const ch
     if (i->result && i->result->kind == IR_VALUE_TEMP) fputs(";\n", fp);
     break;
   case IR_STORE:
-    if (i->data.store.target && i->data.store.target->kind == IR_VALUE_TEMP) {
+    if (i->data.store.target && i->data.store.target->kind == IR_VALUE_FUNCTION) {
+      /* Deklarasi fungsi: bind closure AST ke env — sejajar IR machine.
+       * Dibutuhkan agar trampoline IR_INTERP (class/mod/import) bisa
+       * memanggil fungsi yang dideklarasikan di file yang di-compile. */
+      fputs("  rupa_bind_function(", fp);
+      fputs(env, fp);
+      fputs(", ", fp);
+      cstr(fp, i->data.store.target->data.name);
+      fputs(", g_rupa_ast);\n", fp);
+    } else if (i->data.store.target && i->data.store.target->kind == IR_VALUE_TEMP) {
       fprintf(fp, "  %s = ", tempName(i->data.store.target));
       emitValue(g, NULL, i->data.store.value, env);
       fputs(";\n", fp);
@@ -414,8 +808,20 @@ static void emitInstruction(CGen *g, IRInstruction *i, const char *env, const ch
     fail(g, "string-slot IR is not yet supported by the C backend"); break;
   case IR_CAST:
     fail(g, "IR_CAST is not yet supported by the C backend"); break;
-  case IR_INTERP:
-    fail(g, "IR_INTERP requires AST/runtime interpreter and cannot be compiled yet"); break;
+  case IR_INTERP: {
+    /* Trampoline: evaluasi node AST lewat interpreter runtime. Payload
+     * call.count = node id (lihat irInterp di ir/ir.c). */
+    if (!g->ast) {
+      fail(g, "IR_INTERP requires the source AST (compileIR called without AST)");
+      return;
+    }
+    fputs("  { InterpreterResult r = interpretNode(g_rupa_ast, ", fp);
+    fprintf(fp, "%d, %s, %s);\n", (int)i->data.call.count, env, err);
+    if (i->result && i->result->kind == IR_VALUE_TEMP)
+      fprintf(fp, "    %s = r.value;\n", tempName(i->result));
+    fputs("    if (r.flow == FLOW_ERROR) return valueNull();\n  }\n", fp);
+    break;
+  }
   default:
     fail(g, "unsupported IR opcode %d", (int)i->op); break;
   }
@@ -429,8 +835,14 @@ static void emitHelpers(CGen *g) {
   fputs("static RuntimeValue rupa_binary(const char *op,RuntimeValue a,RuntimeValue b,Error *e){ bool ok=false; RuntimeValue v=valueBinaryApply(op,a,b,&ok); if(!ok&&e) addRuntimeError(e,ERR_TYPE_MISMATCH,op,\"invalid operands\"); return v; }\n", fp);
   fputs("static RuntimeValue rupa_neg(RuntimeValue v){ if(v.type==VALUE_NUMBER)return valueNumber(-v.as.number); if(v.type==VALUE_DECIMAL)return valueDecimal(-v.as.decimal); return valueNull(); }\n", fp);
   fputs("static RuntimeValue valueCompare(const char *op,RuntimeValue a,RuntimeValue b){ bool r=false; if(!strcmp(op,\"==\"))r=valueEquals(a,b); else if(!strcmp(op,\"!=\"))r=!valueEquals(a,b); else if((a.type==VALUE_NUMBER||a.type==VALUE_DECIMAL)&&(b.type==VALUE_NUMBER||b.type==VALUE_DECIMAL)){double x=a.type==VALUE_DECIMAL?a.as.decimal:(double)a.as.number,y=b.type==VALUE_DECIMAL?b.as.decimal:(double)b.as.number; if(!strcmp(op,\"<\"))r=x<y; else if(!strcmp(op,\"<=\"))r=x<=y; else if(!strcmp(op,\">\"))r=x>y; else if(!strcmp(op,\">=\"))r=x>=y;} return valueBoolean(r); }\n", fp);
-  fputs("static RuntimeValue rupa_call(RuntimeValue callee,RuntimeEnv *env,Error *e,size_t n,RuntimeValue *a){ if(callee.type==VALUE_NATIVE_FUNCTION&&callee.as.nativeFunc){ struct RuntimeNativeFunction *f=callee.as.nativeFunc; int argc=(int)n+(f->hasReceiver?1:0); RuntimeValue *argv=calloc(argc?argc:1,sizeof(*argv)); int off=0; if(f->hasReceiver){argv[0]=f->receiver?*f->receiver:valueNull();off=1;} for(size_t i=0;i<n;i++)argv[i+off]=a[i]; InterpreterResult r=f->func(argc,argv,env,e); free(argv); return r.value;} if(e)addRuntimeError(e,ERR_INVALID_CALL,\"function\",\"value is not callable\"); return valueNull(); }\n", fp);
-  fputs("static RuntimeValue rupa_call_named(const char *name,RuntimeEnv *env,Error *e,size_t n,RuntimeValue *a){ RuntimeValue fn=valueNull(); if(name)semGet(env,name,&fn); if(fn.type==VALUE_NATIVE_FUNCTION)return rupa_call(fn,env,e,n,a); if(name&&!strcmp(name,\"print\")){bool streamed=false;printRenderArgs(a,(int)n,env,e,stdout,false,&streamed);return valueNull();} if(e)addRuntimeError(e,ERR_INVALID_CALL,\"function\",name?name:\"value is not callable\"); return valueNull(); }\n", fp);
+  fputs("static const char *rupa_param_name(Node *node,int id){ if(!node||id<0||id>=node->length)return NULL; AstNode *a=&node->ast[id]; if(a->type==NODE_IDENTIFIER)return a->identifier.name; if(a->type==NODE_LITERAL_ID)return a->string.value; if(a->type==NODE_ANNOTATION){int name=a->annotation.name; if(name>=0&&name<node->length&&node->ast[name].type==NODE_IDENTIFIER)return node->ast[name].identifier.name;} return NULL; }\n", fp);
+  fputs("static RuntimeValue rupa_call_value(RuntimeValue fn,RuntimeEnv *env,Error *e,size_t n,RuntimeValue *a){\n", fp);
+  fputs("  if(fn.type==VALUE_NATIVE_FUNCTION&&fn.as.nativeFunc){ struct RuntimeNativeFunction *f=fn.as.nativeFunc; int argc=(int)n+(f->hasReceiver?1:0); RuntimeValue *argv=calloc(argc?argc:1,sizeof(*argv)); int off=0; if(f->hasReceiver){argv[0]=f->receiver?*f->receiver:valueNull();off=1;} for(size_t i=0;i<n;i++)argv[i+off]=a[i]; InterpreterResult r=f->func(argc,argv,env,e); free(argv); return r.value; }\n", fp);
+  fputs("  if(fn.type==VALUE_FUNCTION&&fn.as.function){ RuntimeFunction *f=fn.as.function; RuntimeEnv *local=semCreateEnv(f->closure); if(!local)return valueNull(); int argc=(int)n; if(argc>f->paramLength)argc=f->paramLength; for(int i=0;i<argc;i++){const char *pn=rupa_param_name(f->node,f->params[i]); if(pn)semSet(local,pn,a[i]);} InterpreterResult r=interpretNode(f->node,f->body,local,e); const char *fname=NULL; if(f->name>=0&&f->name<f->node->length){AstNode *nn=&f->node->ast[f->name]; if(nn->type==NODE_IDENTIFIER)fname=nn->identifier.name; else if(nn->type==NODE_LITERAL_ID)fname=nn->string.value;} if(r.flow==FLOW_RETURN&&f->returnType>=0){char typeName[256]; if(formatAstTypeName(f->node,f->returnType,typeName,sizeof(typeName))){ if(!strcmp(typeName,\"void\")){ if(r.value.type!=VALUE_NULL&&e)addRuntimeError(e,ERR_TYPE_MISMATCH,fname?fname:\"?\",\"function is void and cannot return a value\"); } else if(r.value.type!=VALUE_NULL){ analyzerCheckReturnType(fname,typeName,r.value,e); } } } return r.value; }\n", fp);
+  fputs("  if(e)addRuntimeError(e,ERR_INVALID_CALL,\"function\",\"value is not callable\"); return valueNull();\n}\n", fp);
+  fputs("static RuntimeValue rupa_call(RuntimeValue callee,RuntimeEnv *env,Error *e,size_t n,RuntimeValue *a){ return rupa_call_value(callee,env,e,n,a); }\n", fp);
+  fputs("static RuntimeValue rupa_call_named(const char *name,RuntimeEnv *env,Error *e,size_t n,RuntimeValue *a){ RuntimeValue fn=valueNull(); if(name)semGet(env,name,&fn); if(fn.type==VALUE_NATIVE_FUNCTION||fn.type==VALUE_FUNCTION)return rupa_call_value(fn,env,e,n,a); if(name&&!strcmp(name,\"print\")){bool streamed=false;printRenderArgs(a,(int)n,env,e,stdout,false,&streamed);return valueNull();} if(e)addRuntimeError(e,ERR_INVALID_CALL,\"function\",name?name:\"value is not callable\"); return valueNull(); }\n", fp);
+  fputs("static void rupa_bind_function(RuntimeEnv *env,const char *name,Node *ast){ if(!env||!name||!ast)return; for(int ni=0;ni<ast->length;ni++){ AstNode *an=&ast->ast[ni]; if(an->type!=NODE_FUNCTION_DECL)continue; const char *dn=NULL; if(an->function.name>=0&&an->function.name<ast->length){AstNode *nn=&ast->ast[an->function.name]; if(nn->type==NODE_IDENTIFIER)dn=nn->identifier.name; else if(nn->type==NODE_LITERAL_ID)dn=nn->string.value;} if(!dn||strcmp(dn,name))continue; RuntimeFunction *rf=gccalloc(1,sizeof(*rf)); if(!rf)return; rf->node=ast; rf->name=an->function.name; rf->params=an->function.params; rf->paramLength=an->function.paramLength; rf->body=an->function.body; rf->returnType=an->function.returnType; rf->closure=env; semSet(env,name,valueFunction(rf)); return; } }\n", fp);
   fputs("static RuntimeValue rupa_member_get(RuntimeValue o,const char *k,Error *e){ RuntimeValue v=valueNull(); if(o.type==VALUE_OBJECT)valueObjectGet(o,k,&v); else if(o.type==VALUE_ARRAY&&!strcmp(k,\"length\"))v=valueNumber(o.as.array.length); else if(o.type==VALUE_STRING&&!strcmp(k,\"length\"))v=valueNumber(o.as.string?(long long)strlen(o.as.string):0); else if(e)addRuntimeError(e,ERR_TYPE_MISMATCH,\"object\",\"member access on non-object\"); return v; }\n", fp);
   fputs("static RuntimeValue rupa_member_set(RuntimeValue o,const char *k,RuntimeValue v,Error *e){ if(o.type==VALUE_OBJECT){valueObjectSet(&o,k,v);return o;} if(e)addRuntimeError(e,ERR_TYPE_MISMATCH,\"object\",\"member assignment on non-object\"); return o; }\n", fp);
   fputs("static RuntimeValue rupa_index_get(RuntimeValue a,RuntimeValue i,Error *e){ if(a.type==VALUE_ARRAY&&i.type==VALUE_NUMBER&&i.as.number>=0&&i.as.number<a.as.array.length)return a.as.array.items[i.as.number]; if(a.type==VALUE_PTR){bool fatal=false; RuntimeValue v=memoryPtrGet(a,i,e,&fatal);return v;} return valueNull(); }\n", fp);
@@ -469,20 +881,34 @@ static void emitFunction(CGen *g, const IRFunction *fn) {
   fputs("  return valueNull();\n}\n\n",fp);
 }
 
-static int generateC(IRModule *ir, const char *path) {
+static int generateC(IRModule *ir, Node *ast, const char *sourcePath,
+                     const char *path) {
   CGen g={0};
+  g.ast=ast;
+  g.sourcePath=sourcePath;
   g.fp=fopen(path,"w");
   if(!g.fp){fprintf(stderr,"rupa: cannot write %s: %s\n",path,strerror(errno));return 1;}
   collectModule(&g,ir);
+  if(g.usesInterp&&!g.ast)
+    fail(&g,"IR_INTERP requires the source AST (compileIR called without AST)");
   if(!g.unsupported) emitHelpers(&g);
+  if(!g.unsupported) emitAstBuilder(&g);
   if(!g.unsupported) emitPrototypes(&g);
   for(size_t i=0;i<g.functions.count&&!g.unsupported;i++) emitFunction(&g,g.functions.items[i]);
   if(!g.unsupported){
-    fputs("int main(void) {\n  gcinit(100);\n  RuntimeEnv *env=semCreateEnv(NULL);\n  if(!env){gcclean();return 1;}\n  stdlibInit(env);\n  builtinsInit(env);\n  Error *error=createError(16);\n  RuntimeValue none=valueNull();\n  (void)none;\n",g.fp);
-    bool hasMain=false;
-    for(size_t i=0;i<g.functions.count;i++) if(!strcmp(g.functions.items[i]->name,"main")){hasMain=true;break;}
-    if(hasMain) fputs("  rupa_fn_main(env,error,0,NULL);\n",g.fp);
-    fputs("  int status=(error&&error->size)?1:0; if(error&&error->size) printErrors(error); gcclean(); return status;\n}\n",g.fp);
+    fputs("int main(int argc, char **argv) {\n  gcinit(100);\n  stdlibLoaderInit();\n",g.fp);
+    if(g.ast) fputs("  g_rupa_ast = rupa_build_ast();\n",g.fp);
+    if(g.sourcePath&&*g.sourcePath){
+      fputs("  setSourceFilePath(",g.fp); cstr(g.fp,g.sourcePath); fputs(");\n",g.fp);
+    }
+    fputs("  RuntimeEnv *env=semCreateEnv(NULL);\n  if(!env){gcclean();return 1;}\n  stdlibInit(env);\n  builtinsInit(env);\n  runnerSetProgramArgs((const char *const *)argv + 1, argc > 1 ? argc - 1 : 0);\n  runnerBindArgs(env);\n  extern struct EventLoop *g_event_loop;\n  g_event_loop=eventLoopCreate();\n  Error *error=createError(16);\n  RuntimeValue none=valueNull();\n  (void)none;\n",g.fp);
+    /* Entry program = IRFunction "__program" (NODE_PROGRAM). User main
+     * dipanggil dari dalamnya (auto-main) dengan argumen program — simbol
+     * C user main (rupa_fn_main) tidak bertabrakan dengan entry. */
+    bool hasEntry=false;
+    for(size_t i=0;i<g.functions.count;i++) if(!strcmp(g.functions.items[i]->name,"__program")){hasEntry=true;break;}
+    if(hasEntry) fputs("  rupa_fn___program(env,error,0,NULL);\n",g.fp);
+    fputs("  for(int i=0;i<1000&&eventLoopHasPending(g_event_loop);i++) eventLoopRun(g_rupa_ast,g_event_loop,env,error);\n  eventLoopDestroy(g_event_loop); g_event_loop=NULL;\n  int status=(error&&error->size)?1:0; if(error&&error->size) printErrors(error); gcclean(); return status;\n}\n",g.fp);
   }
   fclose(g.fp); free(g.temps.items); free(g.functions.items);
   if(g.unsupported){unlink(path);fprintf(stderr,"rupa: compile: %s\n",g.reason);return 1;}
@@ -585,7 +1011,8 @@ static int runCC(const char *sourceC, const char *output) {
   return system(cmd) == 0 ? 0 : 1;
 }
 
-int compileIR(IRModule *ir, const char *output) {
+int compileIR(IRModule *ir, Node *ast, const char *sourcePath,
+              const char *output) {
   if (!ir || !output || !*output) {
     fprintf(stderr, "rupa: compile: IR and output are required\n");
     return 1;
@@ -594,7 +1021,7 @@ int compileIR(IRModule *ir, const char *output) {
   char tmp[2048];
   snprintf(tmp, sizeof(tmp), "%s.rupa.gen.c", output);
 
-  int rc = generateC(ir, tmp);
+  int rc = generateC(ir, ast, sourcePath, tmp);
   if (rc == 0) rc = runCC(tmp, output);
 
   remove(tmp);

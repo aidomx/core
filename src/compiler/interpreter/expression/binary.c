@@ -108,8 +108,15 @@ static char *textOf(RuntimeValue value) {
     bool first = true;
     for (struct RuntimeObjectEntry *e = value.as.object.entries; e;
          e = e->next) {
-      /* Skip anchor implisit (key "") — metadata internal list. */
-      if (e->key && e->key[0] == '\0') continue;
+      /* Skip anchor implisit + metadata internal "__*" / registry lama
+       * (sejajar valuePrint/valuePrintTo): object tidak boleh membocorkan
+       * `_private`, `__package`, `_imports`, dst saat dikonversi ke teks. */
+      if (e->key && (e->key[0] == '\0' || !strncmp(e->key, "__", 2) ||
+                     strcmp(e->key, "_private") == 0 ||
+                     strcmp(e->key, "_imports") == 0 ||
+                     strcmp(e->key, "_class") == 0 ||
+                     strcmp(e->key, "_created") == 0))
+        continue;
       if (!first) bufAppend(&buf, &len, &cap, ", ");
       first = false;
       bufAppend(&buf, &len, &cap, e->key ? e->key : "null");

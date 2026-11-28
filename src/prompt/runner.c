@@ -5,6 +5,39 @@
 #include <io.h>
 #endif
 
+/* ---- Argumen program (`rupa file.rp x y`) ----
+ * Disimpan sebagai pointer ke argv proses dan dibaca runnerBindArgs saat
+ * env eksekusi dibuat. Nilainya tidak berubah selama satu run. */
+static int g_program_argc = 0;
+static int g_program_argcap = 0;
+static const char **g_program_args = NULL;
+
+void runnerSetProgramArgs(const char *const *args, int count) {
+  int n = count > 0 ? count : 0;
+  if (n > g_program_argcap) {
+    const char **grown = realloc(g_program_args, (size_t)n * sizeof(*grown));
+    if (!grown) {
+      g_program_argc = 0;
+      return;
+    }
+    g_program_args = grown;
+    g_program_argcap = n;
+  }
+  g_program_argc = n;
+  for (int i = 0; i < n; i++) g_program_args[i] = args[i];
+}
+
+void runnerBindArgs(RuntimeEnv *env) {
+  if (!env) return;
+  semSet(env, "RUPA_ARGC", valueNumber(g_program_argc));
+  RuntimeValue *items = gccalloc((size_t)(g_program_argc > 0 ? g_program_argc : 1),
+                                 sizeof(*items));
+  if (!items) return;
+  for (int i = 0; i < g_program_argc; i++)
+    items[i] = valueString(gcstrdup(g_program_args[i]));
+  semSet(env, "RUPA_ARGS", valueArray(items, g_program_argc));
+}
+
 typedef struct {
   char *path;
   char *content;
@@ -303,6 +336,10 @@ int run(const char *paths[], int length) {
   const char *index = paths[1];
   const char *output = NULL;
 
+  /* Token bukan opsi setelah file = argumen program (RUPA_ARGS). */
+  const char *progArgs[length > 0 ? length : 1];
+  int progArgc = 0;
+
   for (int i = 2; i < length; i++) {
     if (strcmp(paths[i], "-o") == 0) {
       if (i + 1 >= length || !paths[i + 1] || !*paths[i + 1]) {
@@ -314,10 +351,14 @@ int run(const char *paths[], int length) {
     } else if (paths[i][0] == '-') {
       fprintf(stderr, "rupa: unknown option '%s' (lihat: rupa help)\n", paths[i]);
       return 1;
+    } else {
+      progArgs[progArgc++] = paths[i];
     }
   }
 
   bool compile = output != NULL;
+  /* Mode compile: argumen program milik binary hasil, bukan proses ini. */
+  runnerSetProgramArgs(progArgs, compile ? 0 : progArgc);
 
   if (isDirectory(index)) {
     static char indexBuf[1024];
@@ -464,7 +505,7 @@ int run(const char *paths[], int length) {
 
     if (compile) {
       /* Frontend selesai. Backend compiler hanya menerima IR. */
-      int status = compileIR(cachedIr, output);
+      int status = compileIR(cachedIr, node, index, output);
       return status;
     }
 

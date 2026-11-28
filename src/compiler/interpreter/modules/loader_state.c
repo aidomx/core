@@ -144,28 +144,26 @@ int moduleCacheCount(void) { return g_module_cache_count; }
  * normal DAN pre-redirect cache (tree export). Binding hasil `import`
  * (isImport) selalu hidden: bukan milik module.
  *
- * Export surface `pub` (design fn/namespace): bila env punya binding
- * `pub` (hasPub), HANYA binding pub yang diterbitkan — default private.
- * Member private diterbitkan sebagai null + metadata `_private` agar
- * akses dari luar menghasilkan PrivateError (pola policy export lama).
- * File tanpa `pub` sama sekali = perilaku lama (semua ikut). */
+ * Default private (design fn/namespace): HANYA binding `pub` yang menjadi
+ * surface module. Member non-pub diterbitkan sebagai null di surface +
+ * nilai aslinya di `_private` — akses dari luar = PrivateError, sedangkan
+ * export eksplisit dan import se-package masih bisa membaca nilai asli
+ * (lihat modObjectLookup/modPublishObject di loader_export.c).
+ * File tanpa `pub` sama sekali = tidak menerbitkan apa pun. */
 RuntimeValue buildWholeEnvValue(RuntimeEnv *env) {
   struct RuntimeObjectEntry *entries = NULL;
   struct RuntimeObjectEntry *priv_entries = NULL;
-  bool pubMode = semHasPub(env);
   for (RuntimeBinding *b = env->bindings; b; b = b->next) {
     if (strcmp(b->name, "AWAIT") == 0 || strcmp(b->name, "SUCCESS") == 0 ||
         strcmp(b->name, "ERROR") == 0)
       continue;
     if (b->value.type == VALUE_NATIVE_FUNCTION) continue;
     if (b->isImport) continue;
-    if (pubMode && !b->isPub) {
-      /* Private: terbitkan null di surface + catat di _private — akses
-       * luar = PrivateError (member_get menemukan null lalu melihat
-       * _private; selaras pola policy export lama modFilterPolicies). */
+    if (!b->isPub) {
+      /* Private: null di surface + nilai asli di _private. */
       struct RuntimeObjectEntry *p = gccalloc(1, sizeof(*p));
       p->key = gcstrdup(b->name);
-      p->value = valueNull();
+      p->value = b->value;
       p->next = priv_entries;
       priv_entries = p;
 
@@ -182,7 +180,7 @@ RuntimeValue buildWholeEnvValue(RuntimeEnv *env) {
     e->next = entries;
     entries = e;
   }
-  if (pubMode && priv_entries) {
+  if (priv_entries) {
     struct RuntimeObjectEntry *pe = gccalloc(1, sizeof(*pe));
     pe->key = gcstrdup("_private");
     pe->value = valueObject(priv_entries);

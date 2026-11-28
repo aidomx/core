@@ -1,13 +1,14 @@
 #include <rupa.h>
 
+#include "execute_internal.h"
 #include "rewrite_internal.h"
 
 /* ============================================================
  * rewrite_stmt.c — statement (AST -> IR)
  *
- * buildProgram menurunkan NODE_PROGRAM menjadi IRFunction "main";
+ * buildProgram menurunkan NODE_PROGRAM menjadi IRFunction "__program";
  * fungsi deklarasi menjadi IRFunction tersendiri. Assign menangani
- * kontrak type (analyzer check + scope type), new Contract, dan
+ * kontrak type (analyzer check + scope type), new T(), dan
  * write-through string slot. buildStatementValue adalah dispatcher
  * statement -> builder; node runtime penuh (struct/enum/class/mod/
  * async) di-trampoline ke interpreter via IR_INTERP.
@@ -34,30 +35,47 @@ static bool topLevelIsMainCall(Node *node, int id) {
 }
 
 void buildProgram(IRBuilder *b, Node *node, int root) {
-  IRFunction *fn = irFunctionCreate(b->module, "main", NULL);
+  /* Nama entry internal, BUKAN "main": user main (main(argc,args))
+   * adalah IRFunction tersendiri — nama sama akan bertabrakan di backend C. */
+  IRFunction *fn = irFunctionCreate(b->module, "__program", NULL);
   b->function = fn;
   b->block = irBlockCreate(fn, "entry");
 
   bool hasMainDecl = false;
   bool mainCalled = false;
+  int mainParams = 0;
   for (AstDeclaration *d = node->ast[root].program.declarations; d; d = d->next) {
     AstNode *a = &node->ast[d->nodeId];
     if (a->type == NODE_FUNCTION_DECL && a->function.name >= 0 && a->function.name < node->length &&
         node->ast[a->function.name].type == NODE_IDENTIFIER &&
-        !strcmp(node->ast[a->function.name].identifier.name, "main") &&
-        a->function.paramLength == 0)
+        !strcmp(node->ast[a->function.name].identifier.name, "main")) {
       hasMainDecl = true;
+      mainParams = a->function.paramLength;
+    }
     if (topLevelIsMainCall(node, d->nodeId)) mainCalled = true;
     buildStatementValue(b, d->nodeId);
   }
 
-  /* `main()` otomatis (design class, entry point): deklarasi main
-   * zero-param yang tidak dipanggil eksplisit di-call implicit di
-   * akhir blok program — satu frame eksekusi, identik dengan call
-   * manual (free variable + IR_CHECK + stdlib semua terjangkau).
-   * main berparameter: bukan entry point, tidak di-call. */
-  if (hasMainDecl && !mainCalled)
-    irEmit(b->block, irCall(NULL, irGlobal(nullType(), "main"), NULL, 0));
+  /* `main()` otomatis (design class, entry point): deklarasi main yang
+   * tidak dipanggil eksplisit di-call implicit di akhir blok program —
+   * satu frame eksekusi, identik dengan call manual (free variable +
+   * IR_CHECK + stdlib semua terjangkau).
+   *   main()             → tanpa argumen
+   *   main(argc, args)   → RUPA_ARGC / RUPA_ARGS (argv program)
+   * Bentuk parameter lain bukan entry point otomatis. */
+  if (hasMainDecl && !mainCalled) {
+    if (mainParams == 2) {
+      /* args harus hidup di GC arena: irCall menyimpan pointer array. */
+      IRValue **args = gccalloc(2, sizeof(*args));
+      if (args) {
+        args[0] = irGlobal(nullType(), "RUPA_ARGC");
+        args[1] = irGlobal(nullType(), "RUPA_ARGS");
+        irEmit(b->block, irCall(NULL, irGlobal(nullType(), "main"), args, 2));
+      }
+    } else if (mainParams == 0) {
+      irEmit(b->block, irCall(NULL, irGlobal(nullType(), "main"), NULL, 0));
+    }
+  }
 
   irEmit(b->block, irReturn(irNull(NULL)));
 }
@@ -90,7 +108,10 @@ void buildFunctionDecl(IRBuilder *b, Node *node, const AstNode *a) {
   b->scopes = NULL;
 
   for (int i = 0; i < a->function.paramLength; i++) {
-    const char *pname = nodeName(node, a->function.params[i]);
+    /* Param bisa identifier polos atau anotasi (`a: string`); tanpa
+     * irParamName, param beranotasi hilang dari IRFunction (param_count
+     * 0) sehingga binary -o tidak pernah mengikat nilainya. */
+    const char *pname = irParamName(node, a->function.params[i]);
     if (!pname) continue;
     IRValue *p = irParam(nullType(), pname);
     scopeBind(b, pname, p);
@@ -127,42 +148,8 @@ void buildAssign(IRBuilder *b, Node *node, const AstNode *a, int id) {
   (void)node;
   const char *name = nodeName(b->astRef, a->assign.target);
 
-  /* new Contract (C1–C4): intercept SEBELUM buildNode — alokasi dari
-   * anotasi via IR_ALLOC(IR_TYPE_POINTER). Nama tipe elemen (C2: 'T[]'
-   * direduksi ke 'T' saat lookup) di-resolve executor dari payload
-   * alloc.type->name; count = arg kedua Contract (default 1).
-   * C1 (tanpa anotasi) tak mungkin di sini — blok ini hanya jalan
-   * bila assign.type >= 0; `p = new Contract()` polos jatuh ke jalur
-   * new biasa dan ditolak oleh memoryNewCall (tipe Contract tak dikenal). */
-  if (a->assign.type >= 0 && memoryContractIsContract(b->astRef, a->assign.value)) {
-    const char *ann = annotationTypeName(b, a->assign.type);
-    AstNode *call = &b->astRef->ast[a->assign.value];
-    IRValue *count =
-        call->call.length >= 2 ? buildNode(b, call->call.args[1]) : irNumber(1, numberType());
-    /* Bentuk 3-arg = calloc custom: elemSize ditunda ke eksekusi via
-     * elemSize < 0 (payload = node id arg kedua); bila arg elemSize
-     * literal, elemSize di-set langsung. */
-    int elemSize = 0;
-    if (call->call.length == 3) {
-      AstNode *es = &b->astRef->ast[call->call.args[2]];
-      if (es->type == NODE_NUMBER) {
-        elemSize = (int)es->number.value;
-      } else {
-        elemSize = -call->call.args[2];
-      }
-    }
-    IRType *ptrT = irTypeCreate(IR_TYPE_POINTER, ann ? ann : "ptr", sizeof(void *));
-    IRValue *res = irTemp(ptrT);
-    irEmit(b->block, irAlloc(res, ptrT, count, 1, elemSize));
-    IRValue *slot = scopeFind(b, name);
-    if (!slot) slot = newLocal(b, name);
-    if (ann) scopeSetType(b, name, ann);
-    irEmit(b->block, irStore(slot, res));
-    return;
-  }
-
   /* Write-through string slot (design/str_memory.txt): name = "rudi" /
-   * name = dupl(...) pada handle Contract string — decision butuh env
+   * name = dupl(...) pada handle string (new String()) — decision butuh env
    * & binding runtime, jadi trampoline seluruh NODE_ASSIGN. */
   {
     AstNode *targetAst = &b->astRef->ast[a->assign.target];
@@ -265,31 +252,6 @@ void buildAnnotation(IRBuilder *b, Node *node, const AstNode *a) {
   IRValue *slot = scopeFind(b, name);
   if (!slot) slot = newLocal(b, name);
   if (a->annotation.value < 0) return;
-
-  /* new Contract (C1–C4) — sejajar buildAssign. */
-  if (memoryContractIsContract(b->astRef, a->annotation.value)) {
-    const char *ann = annotationTypeName(b, a->annotation.type);
-    AstNode *call = &b->astRef->ast[a->annotation.value];
-    IRValue *count =
-        call->call.length >= 2 ? buildNode(b, call->call.args[1]) : irNumber(1, numberType());
-    /* Sejajar buildAssign: bentuk 3-arg calloc custom, elemSize
-     * eksplisit atau ditunda (negasi node id). */
-    int elemSize = 0;
-    if (call->call.length == 3) {
-      AstNode *es = &b->astRef->ast[call->call.args[2]];
-      if (es->type == NODE_NUMBER) {
-        elemSize = (int)es->number.value;
-      } else {
-        elemSize = -call->call.args[2];
-      }
-    }
-    IRType *ptrT = irTypeCreate(IR_TYPE_POINTER, ann ? ann : "ptr", sizeof(void *));
-    IRValue *res = irTemp(ptrT);
-    irEmit(b->block, irAlloc(res, ptrT, count, 1, elemSize));
-    if (ann) scopeSetType(b, name, ann);
-    irEmit(b->block, irStore(slot, res));
-    return;
-  }
 
   IRValue *value = buildNode(b, a->annotation.value);
   if (!value) return;

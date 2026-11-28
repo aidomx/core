@@ -76,7 +76,6 @@ IRValue *newLocal(IRBuilder *b, const char *name);
 IRBlock *newBlock(IRBuilder *b, const char *prefix);
 IRValue *slotValue(IRValue *slot);
 const char *annotationTypeName(IRBuilder *b, int typeId);
-bool memoryContractIsContract(Node *node, int valueId);
 
 /* ==================== rewrite_flow.c ==================== */
 

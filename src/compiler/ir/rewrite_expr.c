@@ -417,6 +417,17 @@ IRValue *buildNode(IRBuilder *b, int id) {
     return res;
   }
 
+  case NODE_FUNCTION_DECL: {
+    /* Anonymous function (arrow) di posisi ekspresi: closure dibuat
+     * runtime oleh interpreter (menangkap env saat evaluasi) —
+     * trampoline, sejajar jalur AST/backend C. Fungsi bernama tetap
+     * ditangani buildStatementValue sebagai IRFunction module. */
+    IRInstruction *in = irInterp(id, nullType());
+    IRValue *res = in->result;
+    irEmit(b->block, in);
+    return res;
+  }
+
   default:
     return irNull(NULL);
   }

@@ -437,57 +437,6 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
         break;
       }
       case IR_ALLOC: {
-        /* IR_TYPE_POINTER = new Contract (C1–C4): gccalloc(n, sizeof(T))
-         * dari nama tipe di alloc.type->name; elemen type tercatat di
-         * registry v3 (C2: 'T[]' direduksi ke 'T'). */
-        if (i->data.alloc.type && i->data.alloc.type->kind == IR_TYPE_POINTER) {
-          const char *tname = i->data.alloc.type->name;
-          char type[256] = {0};
-          if (tname) snprintf(type, sizeof(type), "%s", tname);
-          size_t len = strlen(type);
-          if (len >= 2 && !strcmp(type + len - 2, "[]")) type[len - 2] = '\0';
-          int elemSize = 0;
-          RuntimeValue out = valueNull();
-          long long esz = (long long)i->data.alloc.elemSize;
-          if (esz < 0) {
-            /* Calloc custom, elemsize non-literal: negasi node id arg
-             * dievaluasi saat eksekusi (pola IR_INTERP). */
-            RuntimeValue es = valueNull();
-            InterpreterResult esR = interpretNode(m->astRef, (int)-esz, frame.env, m->error);
-            if (esR.flow != FLOW_NORMAL) {
-              machineHalt(&frame);
-              machineFree(&frame);
-              return valueNull();
-            }
-            es = esR.value;
-            if (es.type != VALUE_NUMBER || es.as.number <= 0) {
-              addRuntimeError(m->error, ERR_TYPE_MISMATCH, "new Contract(count, elemsize)",
-                              "elemsize must be a positive number");
-              machineHalt(&frame);
-              machineFree(&frame);
-              return valueNull();
-            }
-            esz = es.as.number;
-          }
-          long long n = 1;
-          if (i->data.alloc.count) {
-            RuntimeValue c = machineGet(&frame, i->data.alloc.count);
-            if (c.type == VALUE_NUMBER && c.as.number > 0) n = c.as.number;
-          }
-          if (esz > 0) {
-            /* new Contract(count, elemsize) — calloc custom: tipe
-             * anotasi tidak harus dikenal, tanpa registrasi elemen
-             * (sejajar jalur AST di memoryContractAssign). */
-            void *handle = gccalloc((size_t)n, (size_t)esz);
-            out = valuePtr(handle);
-          } else if (type[0] && rupaMemorySizeOf(type, &elemSize) && elemSize > 0) {
-            void *handle = gccalloc((size_t)n, (size_t)elemSize);
-            if (handle) gcregsettype(handle, type);
-            out = valuePtr(handle);
-          }
-          if (i->result) machineSet(&frame, i->result, out);
-          break;
-        }
         /* Buat VALUE_ARRAY / VALUE_OBJECT di register hasil.
          * count = panjang array awal; zeroed = object kosong. */
         RuntimeValue v = valueNull();

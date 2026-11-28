@@ -13,7 +13,7 @@ void fmtCall(Formatter *f, Node *node, int id) {
   AstNode *n = &node->ast[id];
   /* new T(args) — alokasi type-driven (design/new_memory.txt): arg
    * pertama adalah NAMA TIPE, dicetak tanpa koma setelah callee:
-   * `new Contract(4)`, bukan `new(Contract, 4)`. */
+   * `new Number(4)`, bukan `new(Number, 4)`. */
   AstNode *callee = &node->ast[n->call.callee];
   const char *cname = callee->type == NODE_IDENTIFIER   ? callee->identifier.name
                       : callee->type == NODE_LITERAL_ID ? callee->string.value

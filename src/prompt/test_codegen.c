@@ -11,9 +11,9 @@
  * output eksekusi interpreter (run()) pada file yang sama — keduanya
  * HARUS identik (backend C wajib meniru semantik IR machine).
  *
- * File test di folder ini sengaja hanya memakai konstruksi yang
- * didukung backend C (tanpa IR_INTERP murni/async) — konstruksi di
- * luar cakupan backend tetap dites di kategori lain.
+ * File test di folder ini memakai konstruksi yang didukung backend C.
+ * IR_INTERP (struct/class/enum/mod) ikut diuji lewat AST yang di-emit
+ * backend; konstruksi di luar cakupan tetap dites di kategori lain.
  * ================================================================ */
 
 #define CG_BIN_MAX 1024
@@ -103,7 +103,7 @@ void testCodegen(const char *paths[], int length) {
       pipelineCachePut(path, node, ir);
     }
 
-    bool compileOk = (compileIR(ir, binPath) == 0) && access(binPath, X_OK) == 0;
+    bool compileOk = (compileIR(ir, node, path, binPath) == 0) && access(binPath, X_OK) == 0;
     if (!compileOk) {
       printf("FAIL | %s (compile failed — cek opcode yang belum ditangani backend)\n", path);
       failed++;

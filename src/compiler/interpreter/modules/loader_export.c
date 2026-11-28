@@ -12,6 +12,111 @@
  *   loader.c         — entry: loadModuleFile/loadModuleFileError
  */
 
+/* ---- Surface module: publik vs private ----------------------------------
+ * Object whole-env module (buildWholeEnvValue) menerbitkan binding publik
+ * di top-level dan binding private sebagai null + nilai aslinya di
+ * `_private`. Helper di bawah memusatkan tiga kebutuhan lintas unit:
+ *   modObjectLookup   — baca member (dengan fallback nilai asli private)
+ *   modPublishObject  — object terbitan (surface + private jadi nyata)
+ *   modObjectInternal — pemanggil se-package (label `__package`)
+ *   modObjectIsPrivate / modObjectPublicCount — validasi import */
+
+/* Metadata internal tidak pernah menjadi member hasil export. */
+static bool modKeyIsMeta(const char *key) {
+  if (!key || !key[0]) return true;
+  return !strncmp(key, "__", 2) || strcmp(key, "_private") == 0 ||
+         strcmp(key, "_imports") == 0 || strcmp(key, "_class") == 0 ||
+         strcmp(key, "_created") == 0;
+}
+
+/* Baca member module. Surface null + tercatat di `_private` = nilai asli
+ * diambil dari `_private` (dipakai jalur export eksplisit dan import
+ * se-package). */
+bool modObjectLookup(RuntimeValue mv, const char *name, RuntimeValue *out) {
+  if (mv.type != VALUE_OBJECT || !name) return false;
+  RuntimeValue v;
+  if (!valueObjectGet(mv, name, &v)) return false;
+  if (v.type == VALUE_NULL) {
+    RuntimeValue priv;
+    if (valueObjectGet(mv, "_private", &priv) && priv.type == VALUE_OBJECT) {
+      RuntimeValue real;
+      if (valueObjectGet(priv, name, &real)) {
+        if (out) *out = real;
+        return true;
+      }
+    }
+  }
+  if (out) *out = v;
+  return true;
+}
+
+/* Nama tercatat private (surface null + ada di `_private`)? */
+bool modObjectIsPrivate(RuntimeValue mv, const char *name) {
+  if (mv.type != VALUE_OBJECT || !name) return false;
+  RuntimeValue v;
+  if (!valueObjectGet(mv, name, &v) || v.type != VALUE_NULL) return false;
+  RuntimeValue priv;
+  if (!valueObjectGet(mv, "_private", &priv) || priv.type != VALUE_OBJECT) return false;
+  RuntimeValue found;
+  return valueObjectGet(priv, name, &found);
+}
+
+/* Jumlah member surface publik (null-private dan metadata tidak dihitung). */
+int modObjectPublicCount(RuntimeValue mv) {
+  if (mv.type != VALUE_OBJECT) return 0;
+  int count = 0;
+  for (struct RuntimeObjectEntry *e = mv.as.object.entries; e; e = e->next) {
+    if (modKeyIsMeta(e->key)) continue;
+    if (modObjectIsPrivate(mv, e->key)) continue;
+    count++;
+  }
+  return count;
+}
+
+/* Object terbitan: surface publik + member private dengan nilai aslinya,
+ * tanpa metadata. Dipakai export eksplisit — cap `export` boleh
+ * menerbitkan member yang tidak ditandai `pub` di file sumbernya. */
+RuntimeValue modPublishObject(RuntimeValue mv) {
+  struct RuntimeObjectEntry *entries = NULL;
+  if (mv.type != VALUE_OBJECT) return valueObject(NULL);
+  for (struct RuntimeObjectEntry *e = mv.as.object.entries; e; e = e->next) {
+    if (modKeyIsMeta(e->key)) continue;
+    RuntimeValue v = e->value;
+    if (v.type == VALUE_NULL) modObjectLookup(mv, e->key, &v);
+    struct RuntimeObjectEntry *se = gccalloc(1, sizeof(*se));
+    se->key = gcstrdup(e->key);
+    se->value = v;
+    se->next = entries;
+    entries = se;
+  }
+  return valueObject(entries);
+}
+
+/* View module untuk pemanggil: se-package = object terbitan (member privat
+ * jadi nilai nyata, agar kode internal package bisa mengaksesnya lewat
+ * namespace); luar package = surface apa adanya (private tetap null +
+ * `_private` → PrivateError). */
+RuntimeValue modValueForCaller(RuntimeValue mv, const char *caller_path) {
+  if (mv.type != VALUE_OBJECT) return mv;
+  if (modObjectInternal(mv, caller_path)) return modPublishObject(mv);
+  return mv;
+}
+
+/* Apakah pemanggil (path file) berada di package yang sama dengan module?
+ * Package = directory dengan index.rp di rantai ancestor (packageRootOf).
+ * Import antar-file se-package boleh membaca member private; pemanggil di
+ * luar package hanya melihat surface `pub`/export. */
+bool modObjectInternal(RuntimeValue mv, const char *caller_path) {
+  if (mv.type != VALUE_OBJECT || !caller_path || !*caller_path) return false;
+  RuntimeValue pkg;
+  if (!valueObjectGet(mv, "__package", &pkg) || pkg.type != VALUE_STRING || !pkg.as.string)
+    return false;
+  char *caller_pkg = packageRootOf(caller_path);
+  bool same = caller_pkg && strcmp(caller_pkg, pkg.as.string) == 0;
+  free(caller_pkg);
+  return same;
+}
+
 /* Bangun object entries dari semua NODE_MOD ExportDecl di program root.
  * `module_path` = path import asal (untuk bare re-export "./name").
  * Member whole module diambil via loadModuleFileError (rekursi loader).
@@ -43,7 +148,7 @@ RuntimeValue modBuildExportEntries(Node *node, int root, const char *module_path
         if (bare_val.type != VALUE_OBJECT) continue;
         struct RuntimeObjectEntry *se = gccalloc(1, sizeof(*se));
         se->key = gcstrdup(en->name);
-        se->value = bare_val;
+        se->value = modPublishObject(bare_val);
         se->next = entries;
         entries = se;
       }
@@ -66,7 +171,8 @@ RuntimeValue modBuildExportEntries(Node *node, int root, const char *module_path
      * + _private metadata, konsisten dengan re-export namespace. */
     if (mod->entryCount == 1 && !mod->entries[0].key && mod->entries[0].type == MOD_WILD &&
         mod->entries[0].name && mod->entries[0].name[0] == '\0') {
-      for (struct RuntimeObjectEntry *fe = mod_val.as.object.entries; fe; fe = fe->next) {
+      RuntimeValue published = modPublishObject(mod_val);
+      for (struct RuntimeObjectEntry *fe = published.as.object.entries; fe; fe = fe->next) {
         bool is_private = false;
         for (int pi = 0; pi < mod->policyCount; pi++) {
           if (mod->policies[pi].name && strcmp(fe->key, mod->policies[pi].name) == 0 &&
@@ -118,7 +224,7 @@ RuntimeValue modBuildExportEntries(Node *node, int root, const char *module_path
       const char *ns_name = mod->entries[0].name;
 
       RuntimeValue member_val;
-      if (!mod->policies && valueObjectGet(mod_val, ns_name, &member_val)) {
+      if (!mod->policies && modObjectLookup(mod_val, ns_name, &member_val)) {
         struct RuntimeObjectEntry *se = gccalloc(1, sizeof(*se));
         se->key = gcstrdup(ns_name);
         se->value = member_val;
@@ -128,8 +234,9 @@ RuntimeValue modBuildExportEntries(Node *node, int root, const char *module_path
       }
 
       if (mod->policyCount > 0 && mod->policies) {
+        RuntimeValue published = modPublishObject(mod_val);
         struct RuntimeObjectEntry *filtered = NULL;
-        for (struct RuntimeObjectEntry *fe = mod_val.as.object.entries; fe; fe = fe->next) {
+        for (struct RuntimeObjectEntry *fe = published.as.object.entries; fe; fe = fe->next) {
           bool is_private = false;
           for (int pi = 0; pi < mod->policyCount; pi++) {
             if (mod->policies[pi].name && strcmp(fe->key, mod->policies[pi].name) == 0 &&
@@ -172,7 +279,7 @@ RuntimeValue modBuildExportEntries(Node *node, int root, const char *module_path
       } else {
         struct RuntimeObjectEntry *se = gccalloc(1, sizeof(*se));
         se->key = gcstrdup(ns_name);
-        se->value = mod_val;
+        se->value = modPublishObject(mod_val);
         se->next = entries;
         entries = se;
       }
@@ -184,7 +291,7 @@ RuntimeValue modBuildExportEntries(Node *node, int root, const char *module_path
     for (int i = 0; i < mod->entryCount; i++) {
       AstModEntry *en = &mod->entries[i];
       RuntimeValue item_val;
-      if (en->name && valueObjectGet(mod_val, en->name, &item_val)) {
+      if (en->name && modObjectLookup(mod_val, en->name, &item_val)) {
         struct RuntimeObjectEntry *se = gccalloc(1, sizeof(*se));
         se->key = gcstrdup(en->key ? en->key : en->name);
         se->value = item_val;

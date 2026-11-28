@@ -16,6 +16,16 @@ RuntimeValue loadModuleFile(const char *module_path, bool require_export) {
   return loadModuleFileError(module_path, require_export, NULL);
 }
 
+/* Label package pada object module (metadata `__package`) — dipakai
+ * modObjectInternal agar import antar-file se-package boleh membaca
+ * member private (batas publik package tetap index/export-nya). */
+static void moduleAttachPackageMeta(const char *canonical, RuntimeValue *v) {
+  if (!canonical || !v || v->type != VALUE_OBJECT) return;
+  char *pkg = packageRootOf(canonical);
+  if (pkg && *pkg) valueObjectSet(v, "__package", valueString(gcstrdup(pkg)));
+  free(pkg);
+}
+
 /* Muat & eksekusi file .rp sebagai modul. Deteksi circular import
  * berbasis path kanonik (RUPA_REALPATH): modul yang masih dalam proses
  * dimuat dan di-import lagi menghasilkan ModuleError — bukan hang.
@@ -215,6 +225,7 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
   bool has_export = false;
   bool has_decl_export = false;
   const char *ns_bare = NULL; /* nama namespace file-level, bila ada */
+  bool has_pub = semHasPub(mod_env);
   {
     AstNode *prog = &node->ast[root];
     for (AstDeclaration *d = prog->program.declarations; d; d = d->next) {
@@ -239,7 +250,7 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
   }
 
   bool enforce = require_export || cross_boundary;
-  if (!has_export && enforce) {
+  if (!has_export && !has_pub && enforce) {
     /* Tree export (design/import_export.txt): leaf package tanpa export
      * sendiri tetap terjangkau VIA parent index-nya. `import z from
      * ./x.y.z` bukan akses langsung ke z.rp — loader mengalihkannya ke
@@ -261,7 +272,9 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
             /* Cache leaf SEBELUM redirect: parent index pasti me-load
              * leaf yang sama untuk re-export — dengan cache, leaf hanya
              * dieksekusi sekali dan parent langsung pakai hasil ini. */
-            moduleCachePut(gcstrdup(canonical), buildWholeEnvValue(mod_env));
+            RuntimeValue leaf_val = buildWholeEnvValue(mod_env);
+            moduleAttachPackageMeta(canonical, &leaf_val);
+            moduleCachePut(gcstrdup(canonical), leaf_val);
             g_source_file_path = prev_path;
             modulePopLoading(); /* lepas frame leaf sebelum muat index */
             RuntimeValue parent_result = loadModuleFileError(idx, require_export, error);
@@ -276,7 +289,7 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
       static char message[MAX_MESSAGE_LENGTH];
       snprintf(message, sizeof(message),
                "Module '%s' does not export anything — nothing to import\n"
-               "  note: add `export <name>` or `export <name> from ./<file>` in '%s'",
+               "  note: mark declarations with `pub` (e.g. `pub hello = \"hello\"`) or add `export ...` in '%s'",
                canonical, canonical);
       setRuntimeErrorLocation(caller_line, caller_row); /* undo lokasi module dalam */
       addError(error, (ErrorInfo){.file = canonical,
@@ -317,6 +330,10 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
     wrap->next = NULL;
     mod_result = valueObject(wrap);
   }
+
+  /* Label package dipasang pada hasil akhir module (setelah wrapper
+   * namespace) — objek inilah yang diterima importer. */
+  moduleAttachPackageMeta(canonical, &mod_result);
 
   /* Salinan sendiri untuk cache — frame di-pop membebaskan canonical. */
   moduleCachePut(gcstrdup(canonical), mod_result);

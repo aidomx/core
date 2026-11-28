@@ -41,47 +41,30 @@ InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
     return interpretFunction(n, a, e, x);
   case NODE_ASSIGN: {
     const char *k = nameOf(n, a->assign.target);
-    /* new Contract (C1–C4): di-intercept SEBELUM evaluasi value —
-     * alokasi dari anotasi; tanpa anotasi = error (C1). */
-    bool contractHandled = false;
-    RuntimeValue contractValue = valueNull();
-    bool contractOk = false;
-    if (a->assign.type >= 0) {
-      const char *ann = typeOf(n, a->assign.type);
-      contractOk = memoryContractAssign(n, a->assign.value, ann, true, e,
-                                        &contractValue, x, &contractHandled);
-      if (contractHandled && !contractOk) return resultFlow(FLOW_ERROR, valueNull());
+    /* const guard SEBELUM evaluasi value: assignment biasa pada
+     * binding const-locked ditolak. Deklarasi const (isConst) selalu
+     * lolos — re-init di setiap iterasi loop / call fungsi. */
+    if (!a->assign.isConst && k && semIsConst(e, k)) {
+      static char message[256];
+      snprintf(message, sizeof(message), "cannot reassign const variable '%s'", k);
+      if (x)
+        addError(x, (ErrorInfo){.code = "ConstError",
+                                .message = message,
+                                .line = n->ast[id].line,
+                                .row = n->ast[id].row,
+                                .type = ERR_TYPE_MISMATCH});
+      return resultFlow(FLOW_ERROR, valueNull());
     }
-    InterpreterResult r;
-    if (contractOk) {
-      r = resultNormal(contractValue);
-    } else {
-      /* const guard SEBELUM evaluasi value: assignment biasa pada
-       * binding const-locked ditolak. Deklarasi const (isConst) selalu
-       * lolos — re-init di setiap iterasi loop / call fungsi. */
-      if (!a->assign.isConst && k && semIsConst(e, k)) {
-        static char message[256];
-        snprintf(message, sizeof(message),
-                 "cannot reassign const variable '%s'", k);
-        if (x)
-          addError(x, (ErrorInfo){.code = "ConstError",
-                                  .message = message,
-                                  .line = n->ast[id].line,
-                                  .row = n->ast[id].row,
-                                  .type = ERR_TYPE_MISMATCH});
-        return resultFlow(FLOW_ERROR, valueNull());
-      }
-      r = interpretNode(n, a->assign.value, e, x);
-      if (r.flow != FLOW_NORMAL) return r;
-    }
+    InterpreterResult r = interpretNode(n, a->assign.value, e, x);
+    if (r.flow != FLOW_NORMAL) return r;
     if (a->assign.type >= 0) {
       analyzerSetErrorLocation(n, a->assign.type);
       /* Handle VALUE_PTR: view type check via registry v3 — scalar
        * check tidak berlaku (handle opaque). */
-      if (r.value.type == VALUE_PTR && !contractOk) {
+      if (r.value.type == VALUE_PTR) {
         if (!memoryHandleTypeCheck(r.value, typeOf(n, a->assign.type), x))
           return resultFlow(FLOW_ERROR, valueNull());
-      } else if (r.value.type != VALUE_PTR && !contractOk &&
+      } else if (r.value.type != VALUE_PTR &&
                  !validateAnnotation(n, a->assign.type, r.value, x)) {
         return resultFlow(FLOW_ERROR, valueNull());
       }
@@ -115,7 +98,7 @@ InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
       if (declaredType) semDeclare(e, k, declaredType);
 
       /* Write-through string slot (design/str_memory.txt): name = "rudi"
-       * / name = dupl(...) menulis ke slot handle Contract string —
+       * / name = dupl(...) menulis ke slot handle string —
        * bukan rebind. Non-ptr & ptr tanpa tipe (dupl) dicoba; handle
        * typed lain (Contract number, dsb) langsung rebind. */
       {
@@ -190,30 +173,16 @@ InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
       return resultNormal(valueNull());
     }
 
-    /* new Contract (C1–C4): intercept sebelum evaluasi — alokasi dari
-     * anotasi; tanpa anotasi = error (C1). */
-    bool contractHandled = false;
-    RuntimeValue contractValue = valueNull();
-    bool contractOk = memoryContractAssign(n, a->annotation.value, type, true, e,
-                                           &contractValue, x, &contractHandled);
-    if (contractHandled && !contractOk) return resultFlow(FLOW_ERROR, valueNull());
-
-    InterpreterResult r;
-    if (contractOk) {
-      r = resultNormal(contractValue);
-    } else {
-      r = interpretNode(n, a->annotation.value, e, x);
-      if (r.flow != FLOW_NORMAL) return r;
-    }
+    InterpreterResult r = interpretNode(n, a->annotation.value, e, x);
+    if (r.flow != FLOW_NORMAL) return r;
     analyzerSetErrorLocation(n, a->annotation.type);
     /* Handle VALUE_PTR: view type check registry v3 — tipe handle
-     * tercatat saat alokasi (new T/Contract), lookup langsung. Handle
-     * VALUE_PTR skip scalar check. Contract: alokasi SUDAH dari
-     * anotasi — check di-skip via contractOk. */
-    if (r.value.type == VALUE_PTR && !contractOk) {
+     * tercatat saat alokasi (new T), lookup langsung. Handle
+     * VALUE_PTR skip scalar check. */
+    if (r.value.type == VALUE_PTR) {
       if (!memoryHandleTypeCheck(r.value, type, x))
         return resultFlow(FLOW_ERROR, valueNull());
-    } else if (r.value.type != VALUE_PTR && !contractOk &&
+    } else if (r.value.type != VALUE_PTR &&
                !validateAnnotation(n, a->annotation.type, r.value, x)) {
       return resultFlow(FLOW_ERROR, valueNull());
     }

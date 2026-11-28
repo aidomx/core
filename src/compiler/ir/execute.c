@@ -45,6 +45,7 @@ void executeIR(IRModule *ir, Node *ast) {
 
   stdlibInit(env);
   builtinsInit(env);
+  runnerBindArgs(env); /* RUPA_ARGC / RUPA_ARGS */
 
   /* Event loop untuk async — sejajar runner.c. */
   extern struct EventLoop *g_event_loop;
@@ -54,8 +55,8 @@ void executeIR(IRModule *ir, Node *ast) {
   IRMachine m;
   machineInit(&m, ir, env, error, ast);
 
-  IRFunction *main = findFunction(ir, "main");
-  if (main) execFunction(&m, main, NULL, 0);
+  IRFunction *entry = findFunction(ir, "__program");
+  if (entry) execFunction(&m, entry, NULL, 0);
 
   /* Drain event loop sampai semua pending event selesai. */
   for (int i = 0; i < 1000 && eventLoopHasPending(g_event_loop); i++)
@@ -85,6 +86,7 @@ int executeIRErrorWithEnv(IRModule *ir, Node *ast, Error *error,
 
   stdlibInit(env);
   builtinsInit(env);
+  runnerBindArgs(env); /* RUPA_ARGC / RUPA_ARGS */
   if (registerEnv) registerEnv(env);
 
   extern struct EventLoop *g_event_loop;
@@ -93,8 +95,8 @@ int executeIRErrorWithEnv(IRModule *ir, Node *ast, Error *error,
   IRMachine m;
   machineInit(&m, ir, env, error, ast);
 
-  IRFunction *main = findFunction(ir, "main");
-  if (main) execFunction(&m, main, NULL, 0);
+  IRFunction *entry = findFunction(ir, "__program");
+  if (entry) execFunction(&m, entry, NULL, 0);
 
   for (int i = 0; i < 1000 && eventLoopHasPending(g_event_loop); i++)
     eventLoopRun(ast, g_event_loop, env, error);

@@ -38,6 +38,31 @@ int grammarParseAssignment(Request *r, int a, int b, int *pos) {
   }
   if (assignPos < 0) return GRAMMAR_NO_MATCH;
 
+  /* Arrow RHS: `f = (x) => { ... }` / `f = x => { ... }` — body blok
+   * ikut baris berikutnya. Tanpa ini b berhenti di `=>`/`{` dan body
+   * arrow hilang (parameter tidak terikat, simbol body tak dikenal). */
+  {
+    int depth = 0;
+    for (int i = assignPos + 1; i < b; i++) {
+      TokenType q = t->data[i].type;
+      if (q == LPAREN || q == LBLOCK || q == LBRACE)
+        depth++;
+      else if (q == RPAREN || q == RBLOCK || q == RBRACE)
+        depth--;
+      else if (q == FAT_ARROW && depth == 0) {
+        int bs = i + 1;
+        while (bs < r->tokens->length && grammarIsWhitespace(t, bs))
+          bs++;
+        if (bs < r->tokens->length && t->data[bs].type == LBRACE) {
+          int close = grammarMatchClose(t, bs, r->tokens->length, LBRACE, RBRACE);
+          if (close >= 0 && close + 1 > b)
+            b = close + 1;
+        }
+        break;
+      }
+    }
+  }
+
   /* If the expression after '=' starts with {, (, or [, it may span
    * multiple lines. Extend b to the matching close token. */
   int firstExpr = assignPos + 1;

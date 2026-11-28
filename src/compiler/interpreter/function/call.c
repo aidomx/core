@@ -116,14 +116,35 @@ static InterpreterResult sizeofCall(Node *node, AstNode *ast, RuntimeEnv *env, E
 }
 
 /*
- * Array builtin methods: push / pop.
+ * Method array yang didelegasikan ke modul `collections` native.
+ * `arr.map(fn)` dan `collections.map(arr, fn)` memakai implementasi
+ * yang sama: receiver ditempel sebagai argumen pertama.
+ */
+static bool isArrayCollectionMethod(const char *name) {
+  static const char *const names[] = {"map",    "filter", "reduce", "find", "some",
+                                      "every",  "sum",    "unique", "sort", "chunk"};
+  if (!name) return false;
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    if (!strcmp(name, names[i])) return true;
+  }
+  return false;
+}
+
+static bool arrayCollectionLookup(const char *name, RuntimeValue *out) {
+  RuntimeValue module = valueNull();
+  if (!stdlibGetModule("collections", &module) || module.type != VALUE_OBJECT) return false;
+  return valueObjectGet(module, name, out) && out->type == VALUE_NATIVE_FUNCTION;
+}
+
+/*
+ * Array builtin methods: push / pop (mutasi in-place) dan method
+ * collections (map/filter/reduce/...).
  *
- * These mutate the array in place, so they are handled here (with access to
- * the env) instead of as plain native functions: after gcrealloc moves the
- * items buffer, the mutated array must be written back to the variable that
- * holds it, otherwise every other reference keeps a stale pointer/length.
- * Method-style mutators stop at Tier 1 on purpose — map/filter/reduce stay
- * plain functions in stdlib/collections so the core stays minimal.
+ * push/pop ditangani di sini (dengan akses ke env) karena setelah
+ * gcrealloc memindahkan buffer items, array yang termutasi harus ditulis
+ * kembali ke variabel pemiliknya. Method collections cukup mendelegasikan
+ * ke fungsi native modul `collections` — satu sumber implementasi untuk
+ * kedua bentuk pemanggilan.
  */
 static InterpreterResult arrayBuiltinCall(Node *node, AstNode *ast, RuntimeEnv *env, Error *error,
                                           bool *handled) {
@@ -145,7 +166,8 @@ static InterpreterResult arrayBuiltinCall(Node *node, AstNode *ast, RuntimeEnv *
 
   bool isPush = !strcmp(mname, "push");
   bool isPop = !strcmp(mname, "pop");
-  if (!isPush && !isPop) return resultNormal(valueNull());
+  bool isCollection = isArrayCollectionMethod(mname);
+  if (!isPush && !isPop && !isCollection) return resultNormal(valueNull());
 
   *handled = true;
 
@@ -153,6 +175,12 @@ static InterpreterResult arrayBuiltinCall(Node *node, AstNode *ast, RuntimeEnv *
   if (base.flow != FLOW_NORMAL) return base;
 
   if (base.value.type != VALUE_ARRAY) {
+    /* Bukan array: biarkan dispatch member biasa supaya object yang
+     * punya field bernama map/filter/... tetap bisa dipanggil. */
+    if (isCollection) {
+      *handled = false;
+      return resultNormal(valueNull());
+    }
     if (error)
       addError(error, (ErrorInfo){.code = "TypeError",
                                   .message = mname == NULL ? "array method expects an array"
@@ -166,6 +194,44 @@ static InterpreterResult arrayBuiltinCall(Node *node, AstNode *ast, RuntimeEnv *
 
   RuntimeValue arr = base.value;
   InterpreterResult ret = resultNormal(valueNull());
+
+  if (isCollection) {
+    RuntimeValue fn = valueNull();
+    if (!arrayCollectionLookup(mname, &fn)) {
+      if (error)
+        addError(error, (ErrorInfo){.code = "InternalError",
+                                    .message = "collections module is not available",
+                                    .line = 0,
+                                    .row = 0,
+                                    .type = ERR_INTERNAL});
+      return resultFlow(FLOW_ERROR, valueNull());
+    }
+
+    /* Receiver jadi argumen pertama; argumen pemanggil menyusul. */
+    int argc = ast->call.length + 1;
+    RuntimeValue *argv = calloc((size_t)argc, sizeof(RuntimeValue));
+    if (!argv) {
+      if (error)
+        addError(error, (ErrorInfo){.code = "InternalError",
+                                    .message = "failed to allocate argument list",
+                                    .line = 0,
+                                    .row = 0,
+                                    .type = ERR_INTERNAL});
+      return resultFlow(FLOW_ERROR, valueNull());
+    }
+    argv[0] = arr;
+    for (int i = 0; i < ast->call.length; i++) {
+      InterpreterResult arg = interpretNode(node, ast->call.args[i], env, error);
+      if (arg.flow != FLOW_NORMAL) {
+        free(argv);
+        return arg;
+      }
+      argv[i + 1] = arg.value;
+    }
+    InterpreterResult result = interpretCallValue(fn, argv, argc, env, error);
+    free(argv);
+    return result;
+  }
 
   if (isPush) {
     /* Append each argument (push() with no args is a no-op). */
@@ -431,4 +497,55 @@ InterpreterResult interpretCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
     return resultNormal(result.value);
   }
   return result;
+}
+
+/* Panggil function value langsung dari C (bukan dari node call AST).
+ * Dipakai native module (collections) yang menerima callback Rupa:
+ *   - VALUE_NATIVE_FUNCTION: diteruskan ke pointer native;
+ *   - VALUE_FUNCTION: frame baru dari closure, parameter terikat, body
+ *     dieksekusi, lalu FLOW_RETURN dinormalkan menjadi nilai biasa
+ *     (sejajar interpretCall);
+ *   - lainnya = TypeError. */
+InterpreterResult interpretCallValue(RuntimeValue fn, RuntimeValue *args, int argc,
+                                     RuntimeEnv *env, Error *error) {
+  if (fn.type == VALUE_NATIVE_FUNCTION && fn.as.nativeFunc)
+    return fn.as.nativeFunc->func(argc, args, env, error);
+
+  if (fn.type == VALUE_FUNCTION && fn.as.function) {
+    RuntimeFunction *function = fn.as.function;
+    RuntimeEnv *local = semCreateEnv(function->closure);
+    if (!local) {
+      if (error)
+        addError(error, (ErrorInfo){.code = "InternalError",
+                                    .message = "failed to allocate callback frame",
+                                    .line = 0,
+                                    .row = 0,
+                                    .type = ERR_INTERNAL});
+      return resultFlow(FLOW_ERROR, valueNull());
+    }
+
+    int count = argc < function->paramLength ? argc : function->paramLength;
+    for (int i = 0; i < count; i++) {
+      const char *name = paramName(function->node, function->params[i]);
+      if (name) semSet(local, name, args[i]);
+    }
+
+    InterpreterResult result =
+        interpretNode(function->node, function->body, local, error);
+    if (result.flow == FLOW_RETURN) return resultNormal(result.value);
+    return result;
+  }
+
+  if (error) {
+    static char message[256];
+    snprintf(message, sizeof(message),
+             "value of type '%s' is not a function and cannot be called",
+             valueTypeName(fn.type));
+    addError(error, (ErrorInfo){.code = "TypeError",
+                                .message = message,
+                                .line = 0,
+                                .row = 0,
+                                .type = ERR_INVALID_CALL});
+  }
+  return resultFlow(FLOW_ERROR, valueNull());
 }

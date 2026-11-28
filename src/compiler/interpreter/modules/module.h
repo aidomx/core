@@ -60,6 +60,17 @@ char *packageRootOf(const char *file_path);         /* malloc'd */
 /* loader_export.c — object entries dari NODE_MOD ExportDecl. */
 RuntimeValue modBuildExportEntries(Node *node, int root, const char *module_path, Error *error);
 
+/* loader_export.c — surface module (publik vs private).
+ * buildWholeEnvValue menerbitkan binding `pub` di top-level dan binding
+ * private sebagai null + nilai asli di `_private`. Helper ini dipakai
+ * lintas unit (loader, dispatch) untuk membaca/menerbitkan surface. */
+bool modObjectLookup(RuntimeValue mv, const char *name, RuntimeValue *out);
+bool modObjectIsPrivate(RuntimeValue mv, const char *name);
+int modObjectPublicCount(RuntimeValue mv);
+RuntimeValue modPublishObject(RuntimeValue mv);
+bool modObjectInternal(RuntimeValue mv, const char *caller_path);
+RuntimeValue modValueForCaller(RuntimeValue mv, const char *caller_path);
+
 /* Buang isi module cache (lihat definisi di loader.c) — dipakai serve.c
  * agar tiap reload dev server tidak menahan versi lama module hasil
  * import. */

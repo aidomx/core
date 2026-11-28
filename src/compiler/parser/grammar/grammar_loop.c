@@ -7,6 +7,33 @@ int grammarParseLoop(Request *r, int a, int b, int limit, int *pos) {
   if (strcmp(k, "for") && strcmp(k, "rev") && strcmp(k, "while"))
     return GRAMMAR_NO_MATCH;
 
+  /* for-in: `for c in chars: ...` / `for c in chars { ... }`.
+   * `in` bukan keyword, jadi token-nya IDENTIFIER bernilai "in".
+   * Binding = identifier pertama, iterable = ekspresi setelah `in`
+   * (dipisah `:` atau `{` seperti loop lain). */
+  if (!strcmp(k, "for") && a + 2 < b &&
+      t->data[a + 1].type == IDENTIFIER &&
+      t->data[a + 2].type == IDENTIFIER && t->data[a + 2].value &&
+      !strcmp(t->data[a + 2].value, "in")) {
+    int sep = b;
+    for (int i = a + 3; i < b; i++)
+      if (t->data[i].type == COLON || t->data[i].type == LBRACE) {
+        sep = i;
+        break;
+      }
+    if (sep > a + 3) {
+      int iterable = grammarParseExpr(r, a + 3, sep);
+      if (iterable >= 0 && iterable != GRAMMAR_NO_MATCH) {
+        int bs = (sep < b && t->data[sep].type == COLON) ? sep + 1 : sep;
+        int next = b;
+        int body = grammarParseKeywordBody(r, bs, limit, &next);
+        *pos = next;
+        return createLoopIn(r->node, t->data[a + 1].value, iterable, body);
+      }
+    }
+    return GRAMMAR_NO_MATCH;
+  }
+
   /* old_loop/mixed (design/next_loop.txt): `for i=0; i < 10: ...` /
    * `rev i=10; i > 0 { ... }` — header berisi `init; cond` dipisah
    * SEMICOLON. Increment/decrement diurus sistem (for maju, rev

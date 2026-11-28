@@ -12,7 +12,7 @@
  * transpile atau codegen tanpa menyentuh interpreter.
  *
  * Struktur hasil:
- *   - NODE_PROGRAM            -> IRFunction "main" + blok "entry"
+ *   - NODE_PROGRAM            -> IRFunction "__program" + blok "entry"
  *   - NODE_FUNCTION_DECL      -> IRFunction tersendiri di module
  *   - Statement lain          -> instruksi di blok current
  *   - NODE_IF/NODE_LOOP/NODE_CASE -> blok + IR_BRANCH/IR_JUMP

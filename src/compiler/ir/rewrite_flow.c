@@ -52,7 +52,77 @@ void buildIf(IRBuilder *b, Node *node, const AstNode *a) {
 
 /* ==================== Loop ==================== */
 
+/* for-in: `for c in chars: ...` — array dievaluasi SEKALI (snapshot),
+ * panjang dibaca sekali, lalu per iterasi elemen di-index dan di-store
+ * ke binding. Break/continue memakai target yang sama dengan loop
+ * range (continue -> step index++). Binding implisit dilepas setelah
+ * loop lewat IR_PROBE_ABSENT/IR_UNBIND, sejajar loop range. */
+static void buildForIn(IRBuilder *b, Node *node, const AstNode *a) {
+  (void)node;
+  if (!a->loop.iterName) return;
+
+  IRValue *iterable = buildNode(b, a->loop.condition);
+  if (!iterable) return;
+
+  /* Snapshot referensi array: assignment ulang ke variabel sumber di
+   * body tidak boleh mengubah array yang sedang diiterasi. */
+  IRValue *array = irTemp(nullType());
+  irEmit(b->block, irStore(array, iterable));
+
+  IRValue *len = irTemp(numberType());
+  irEmit(b->block, irMemberGet(len, array, "length"));
+
+  const char *name = a->loop.iterName;
+  IRValue *slot = scopeFind(b, name);
+  if (!slot) slot = newLocal(b, name);
+
+  IRValue *absentProbe = irTemp(boolType());
+  irEmit(b->block, irProbeAbsent(absentProbe, irGlobal(nullType(), name)));
+
+  IRValue *idx = irTemp(numberType());
+  irEmit(b->block, irStore(idx, irNumber(0, numberType())));
+
+  IRBlock *condBlock = newBlock(b, "loop.forin.cond");
+  IRBlock *bodyBlock = newBlock(b, "loop.forin.body");
+  IRBlock *stepBlock = newBlock(b, "loop.forin.step");
+  IRBlock *endBlock = newBlock(b, "loop.forin.end");
+
+  LoopCtx ctx = {.b = b,
+                 .breakTarget = endBlock,
+                 .continueTarget = stepBlock,
+                 .parent = g_loop};
+  g_loop = &ctx;
+
+  irEmit(b->block, irJump(condBlock));
+  b->block = condBlock;
+  IRValue *cmp = irTemp(boolType());
+  irEmit(b->block, irBinary(IR_LT, cmp, idx, len));
+  irEmit(b->block, irBranch(cmp, bodyBlock, endBlock));
+
+  b->block = bodyBlock;
+  IRValue *elem = irTemp(nullType());
+  irEmit(b->block, irIndexGet(elem, array, idx));
+  irEmit(b->block, irStore(slot, elem));
+  buildBlock(b, a->loop.body);
+  irEmit(b->block, irJump(stepBlock));
+
+  b->block = stepBlock;
+  IRValue *next = irTemp(numberType());
+  irEmit(b->block, irBinary(IR_ADD, next, idx, irNumber(1, numberType())));
+  irEmit(b->block, irStore(idx, next));
+  irEmit(b->block, irJump(condBlock));
+
+  b->block = endBlock;
+  irEmit(b->block, irUnbind(slot, absentProbe));
+  g_loop = ctx.parent;
+}
+
 void buildLoop(IRBuilder *b, Node *node, const AstNode *a) {
+  if (a->loop.kind && !strcmp(a->loop.kind, "forin")) {
+    buildForIn(b, node, a);
+    return;
+  }
+
   bool isFor = a->loop.kind && !strcmp(a->loop.kind, "for");
   bool isRev = a->loop.kind && !strcmp(a->loop.kind, "rev");
 
