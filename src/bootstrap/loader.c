@@ -49,6 +49,7 @@ typedef struct {
   int argc;
 
   const char *exec_code;  /* CMD_EXEC; NULL = argumen kurang */
+  bool exec_stdin;        /* CMD_EXEC `-e --`: baca kode dari stdin */
   const char *help_topic; /* CMD_HELP; NULL = help umum */
 
   /* CMD_FMT: hasil parsing opsi, bukan kerja. */
@@ -199,7 +200,17 @@ int loaderParse(int length, const char *argv[], Loader *ld) {
     if (strcmp(a, "-e") == 0) {
       ld->cmd = CMD_EXEC;
       ld->token = a;
-      ld->exec_code = (i + 1 < length) ? argv[i + 1] : NULL;
+      /* `-e --` = baca program dari stdin (heredoc/pipe); `-e <code>`
+       * tetap inline. Tanpa `--`, argumen berikutnya adalah kode. */
+      if (i + 1 < length && strcmp(argv[i + 1], "--") == 0) {
+        if (i + 2 < length) {
+          fprintf(stderr, "rupa: -e -- reads code from stdin and takes no arguments\n");
+          return 1;
+        }
+        ld->exec_stdin = true;
+      } else {
+        ld->exec_code = (i + 1 < length) ? argv[i + 1] : NULL;
+      }
       return 0;
     }
 
@@ -405,6 +416,9 @@ static int loaderRun(const Loader *ld) {
       return 0;
 
     case CMD_EXEC:
+      if (ld->exec_stdin) {
+        return executeStdin();
+      }
       if (!ld->exec_code) {
         fprintf(stderr, "Error: -e requires a code argument.\n");
         return 0;

@@ -261,7 +261,7 @@ static int loadCachedFile(const char *path, Buffer *buffer) {
       cache->mtime_nsec == getMtimeNsec(&st) &&
       cache->size == st.st_size) {
 
-    if (cache->length >= (size_t)buffer->capacity)
+    if (!bufferReserve(buffer, cache->length + 1))
       return 0;
 
     memcpy(buffer->value, cache->content, cache->length);
@@ -651,8 +651,8 @@ void execute(const char *code) {
   Buffer *buffer = state->buffer;
   size_t len = strlen(code);
 
-  if ((int)len >= buffer->capacity) {
-    fprintf(stderr, "Code is too long.\n");
+  if (len > (size_t)INT_MAX - 1 || !bufferReserve(buffer, len + 1)) {
+    fprintf(stderr, "Code is too large.\n");
     return;
   }
 
@@ -661,4 +661,70 @@ void execute(const char *code) {
   buffer->length = (int)len;
 
   processInput(state);
+}
+
+/* executeStdin — `rupa -e --`: baca seluruh source dari stdin sampai EOF
+ * (heredoc/pipe), lalu jalankan lewat execute(). Buffer tumbuh mengikuti
+ * input; kegagalan alokasi dilaporkan, bukan dipotong diam-diam. */
+int executeStdin(void) {
+  /* Buffer tumbuh sampai EOF; batas praktis hanya INT_MAX karena panjang
+   * source di pipeline disimpan sebagai int. Alokasi gagal = error. */
+  const size_t maxCap = (size_t)INT_MAX;
+  size_t cap = 8192;
+  size_t len = 0;
+  char *code = malloc(cap);
+
+  if (!code) {
+    fprintf(stderr, "Failed to allocate code buffer.\n");
+    return 1;
+  }
+
+  for (;;) {
+    if (len + 1 >= cap) {
+      if (cap < maxCap) {
+        size_t next = cap * 2;
+        if (next > maxCap) next = maxCap;
+        char *grown = realloc(code, next);
+        if (!grown) {
+          fprintf(stderr, "Failed to allocate code buffer.\n");
+          free(code);
+          return 1;
+        }
+        code = grown;
+        cap = next;
+      } else {
+        /* Buffer penuh: satu byte sisa hanya untuk NUL. Cek apakah masih
+         * ada data; EOF di titik ini berarti input pas. */
+        int extra = fgetc(stdin);
+        if (extra == EOF) {
+          if (ferror(stdin)) {
+            fprintf(stderr, "Error reading code from stdin.\n");
+            free(code);
+            return 1;
+          }
+          break;
+        }
+        fprintf(stderr, "Code is too large.\n");
+        free(code);
+        return 1;
+      }
+    }
+
+    size_t got = fread(code + len, 1, cap - len - 1, stdin);
+    len += got;
+
+    if (got == 0) {
+      if (ferror(stdin)) {
+        fprintf(stderr, "Error reading code from stdin.\n");
+        free(code);
+        return 1;
+      }
+      break;
+    }
+  }
+
+  code[len] = '\0';
+  execute(code);
+  free(code);
+  return 0;
 }

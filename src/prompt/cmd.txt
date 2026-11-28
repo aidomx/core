@@ -5,6 +5,7 @@ Rupa language v1.0
 
 rupa <file.rp>         Run a Rupa script
 rupa -e <code>         Execute code
+rupa -e --             Execute code from stdin (heredoc/pipe)
 rupa go [target]       Run class project (.spec)
 rupa go dev|build      Run in dev or build mode
 rupa spec <target>     Generate .spec.example
