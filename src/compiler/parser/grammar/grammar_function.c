@@ -25,6 +25,7 @@ int grammarParseFunction(Request *r, int a, int b, int limit, int *pos) {
 
   int name = createId(r->node, t->data[a].value);
   int *ps = NULL, n = 0, start = a + 2;
+  bool *pcs = NULL; /* sejajar ps: true = parameter `const` */
   int depth = 0; /* kedalaman kurung: koma di dalam nested call bukan pemisah */
   for (int j = a + 2; j <= c; j++) {
     TokenType q = t->data[j].type;
@@ -34,6 +35,21 @@ int grammarParseFunction(Request *r, int a, int b, int limit, int *pos) {
       depth--;
     if (j == c || (j < c && depth == 0 && t->data[j].type == COMMA)) {
       int pid = -1;
+
+      /* Modifier `const` sebelum nama parameter: `main(argc, const args)`.
+       * Keyword dikonsumsi di sini (bukan bagian ekspresi nama) dan
+       * dicatat sejajar ps agar binding parameter bisa dikunci. */
+      int segStart = start;
+      while (segStart < j && grammarIsWhitespace(t, segStart))
+        segStart++;
+      bool isConstParam = false;
+      if (segStart < j && t->data[segStart].type == KEYWORD &&
+          t->data[segStart].value && !strcmp(t->data[segStart].value, "const")) {
+        isConstParam = true;
+        start = segStart + 1;
+        while (start < j && grammarIsWhitespace(t, start))
+          start++;
+      }
 
       /* The lexer normalizes a simple "name: Type" parameter into a
        * single token (IDENTIFIER/LITERAL_ID with .safetyType set), same as
@@ -87,8 +103,14 @@ int grammarParseFunction(Request *r, int a, int b, int limit, int *pos) {
         }
       }
 
-      if (pid >= 0)
+      if (pid >= 0) {
         grammarPushId(&ps, &n, pid);
+        bool *grown = gcrealloc(pcs, sizeof(bool) * (size_t)n);
+        if (grown) {
+          pcs = grown;
+          pcs[n - 1] = isConstParam;
+        }
+      }
       start = j + 1;
     }
   }
@@ -123,8 +145,7 @@ int grammarParseFunction(Request *r, int a, int b, int limit, int *pos) {
   if (head < limit && t->data[head].type == LBRACE) {
     int close = grammarMatchClose(t, head, limit, LBRACE, RBRACE);
     int body = close >= 0 ? grammarParseBlock(r, head, close) : -1;
-    int id = isPub ? createFunctionDeclPub(r->node, name, ps, n, body, returnType)
-                   : createFunctionDecl(r->node, name, ps, n, body, returnType);
+    int id = createFunctionDeclFull(r->node, name, ps, pcs, n, body, returnType, isPub);
     *pos = close >= 0 ? close + 1 : b;
     return id;
   }
@@ -132,8 +153,7 @@ int grammarParseFunction(Request *r, int a, int b, int limit, int *pos) {
   /* `foo(params): Type` tanpa body + tanpa call-arg = deklarasi function
    * dengan return type saja (tanpa body) — bukan call. */
   if (returnType >= 0) {
-    int id = isPub ? createFunctionDeclPub(r->node, name, ps, n, -1, returnType)
-                   : createFunctionDecl(r->node, name, ps, n, -1, returnType);
+    int id = createFunctionDeclFull(r->node, name, ps, pcs, n, -1, returnType, isPub);
     *pos = head;
     return id;
   }

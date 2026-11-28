@@ -234,24 +234,34 @@ int createLoopIn(Node *root, const char *iterName, int iterable, int body) {
   return createAst(root, n);
 }
 
-int createFunctionDecl(Node *root, int name, int *params, int paramLength, int body,
-                       int returnType) {
+int createFunctionDeclFull(Node *root, int name, int *params, bool *paramConst,
+                           int paramLength, int body, int returnType, bool isPub) {
   AstNode n = {.type = NODE_FUNCTION_DECL};
   n.function.name = name;
   n.function.params = copyIds(params, paramLength);
   n.function.paramLength = paramLength;
   n.function.body = body;
   n.function.returnType = returnType;
-  n.function.isPub = false;
+  n.function.isPub = isPub;
+  if (paramConst && paramLength > 0) {
+    n.function.paramConst = gccalloc((size_t)paramLength, sizeof(bool));
+    if (n.function.paramConst)
+      memcpy(n.function.paramConst, paramConst, (size_t)paramLength * sizeof(bool));
+  }
   return createAst(root, n);
+}
+
+int createFunctionDecl(Node *root, int name, int *params, int paramLength, int body,
+                       int returnType) {
+  return createFunctionDeclFull(root, name, params, NULL, paramLength, body,
+                                returnType, false);
 }
 
 /* Varian pub (design fn): `pub a() {}` — deklarasi publik. */
 int createFunctionDeclPub(Node *root, int name, int *params, int paramLength, int body,
                           int returnType) {
-  int id = createFunctionDecl(root, name, params, paramLength, body, returnType);
-  if (id >= 0) root->ast[id].function.isPub = true;
-  return id;
+  return createFunctionDeclFull(root, name, params, NULL, paramLength, body,
+                                returnType, true);
 }
 
 int createStructDecl(Node *root, int name, int body) {

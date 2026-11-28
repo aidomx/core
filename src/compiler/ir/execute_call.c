@@ -74,7 +74,11 @@ RuntimeValue execCall(IRMachine *m, IRValue *callee, IRValue **args, size_t coun
     if (argc > function->paramLength) argc = function->paramLength;
     for (int i = 0; i < argc; i++) {
       const char *pname = irParamName(function->node, function->params[i]);
-      if (pname) semSet(local, pname, machineGet(m, args[i]));
+      if (!pname) continue;
+      if (function->paramConst && function->paramConst[i])
+        semSetConst(local, pname, machineGet(m, args[i]));
+      else
+        semSet(local, pname, machineGet(m, args[i]));
     }
     InterpreterResult r = interpretNode(function->node, function->body, local, m->error);
     /* Nama fungsi untuk pesan error kontrak return-type. */

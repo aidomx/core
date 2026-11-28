@@ -32,15 +32,27 @@ static int arrowFindToken(Token *t, int a, int b) {
   return -1;
 }
 
-/* Satu parameter: `x`, `x: number` (termasuk token gabungan dari lexer). */
-static int arrowParseParam(Request *r, int start, int end) {
+/* Satu parameter: `x`, `x: number` (termasuk token gabungan dari lexer),
+ * opsional `const x` (immutable). */
+static int arrowParseParam(Request *r, int start, int end, bool *isConst) {
   Token *t = r->tokens;
+  if (isConst) *isConst = false;
   while (start < end && grammarIsWhitespace(t, start))
     start++;
   while (end > start && grammarIsWhitespace(t, end - 1))
     end--;
   if (start >= end)
     return -1;
+
+  if (t->data[start].type == KEYWORD && t->data[start].value &&
+      !strcmp(t->data[start].value, "const")) {
+    if (isConst) *isConst = true;
+    start++;
+    while (start < end && grammarIsWhitespace(t, start))
+      start++;
+    if (start >= end)
+      return -1;
+  }
 
   int pid = grammarAnnotationFromSafetyType(r, start, -1);
   if (pid >= 0)
@@ -105,6 +117,7 @@ int grammarParseArrowFunction(Request *r, int a, int b) {
   }
 
   int *ps = NULL, n = 0;
+  bool *pcs = NULL; /* sejajar ps: true = parameter `const` */
   int depth = 0, start = pStart;
   for (int j = pStart; j <= pEnd; j++) {
     TokenType q = (j < pEnd) ? t->data[j].type : UNKNOWN;
@@ -115,9 +128,16 @@ int grammarParseArrowFunction(Request *r, int a, int b) {
         depth--;
     }
     if (j == pEnd || (q == COMMA && depth == 0)) {
-      int pid = arrowParseParam(r, start, j);
-      if (pid >= 0)
+      bool isConst = false;
+      int pid = arrowParseParam(r, start, j, &isConst);
+      if (pid >= 0) {
         grammarPushId(&ps, &n, pid);
+        bool *grown = gcrealloc(pcs, sizeof(bool) * (size_t)n);
+        if (grown) {
+          pcs = grown;
+          pcs[n - 1] = isConst;
+        }
+      }
       start = j + 1;
     }
   }
@@ -154,5 +174,5 @@ int grammarParseArrowFunction(Request *r, int a, int b) {
   if (body < 0)
     return GRAMMAR_NO_MATCH;
 
-  return createFunctionDecl(r->node, -1, ps, n, body, -1);
+  return createFunctionDeclFull(r->node, -1, ps, pcs, n, body, -1, false);
 }

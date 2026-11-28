@@ -115,10 +115,15 @@ void buildFunctionDecl(IRBuilder *b, Node *node, const AstNode *a) {
     if (!pname) continue;
     IRValue *p = irParam(nullType(), pname);
     scopeBind(b, pname, p);
-    IRValue **grown = gcrealloc(fn->params, sizeof(IRValue *) * (fn->param_count + 1));
-    if (grown) {
-      grown[fn->param_count++] = p;
+    size_t slot = fn->param_count;
+    IRValue **grown = gcrealloc(fn->params, sizeof(IRValue *) * (slot + 1));
+    bool *cflags = gcrealloc(fn->param_const, sizeof(bool) * (slot + 1));
+    if (grown && cflags) {
+      grown[slot] = p;
+      cflags[slot] = a->function.paramConst && a->function.paramConst[i];
       fn->params = grown;
+      fn->param_const = cflags;
+      fn->param_count = slot + 1;
     }
   }
 

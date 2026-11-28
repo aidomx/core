@@ -23,11 +23,18 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
   int bound = argc < (int)fn->param_count ? argc : (int)fn->param_count;
   for (int i = 0; i < bound; i++) {
     IRValue *param = fn->params[i];
+    bool isConst = fn->param_const && fn->param_const[i];
     if (param && param->data.name) {
-      if (param->canon)
-        semSetCanon(local, param->canon, param->nameHash, args[i]);
-      else
+      if (param->canon) {
+        if (isConst)
+          semSetConstCanon(local, param->canon, param->nameHash, args[i]);
+        else
+          semSetCanon(local, param->canon, param->nameHash, args[i]);
+      } else if (isConst) {
+        semSetConst(local, param->data.name, args[i]);
+      } else {
         semSet(local, param->data.name, args[i]);
+      }
     }
   }
 
@@ -71,6 +78,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
             rf->node = m->astRef;
             rf->name = an->function.name;
             rf->params = an->function.params;
+            rf->paramConst = an->function.paramConst;
             rf->paramLength = an->function.paramLength;
             rf->body = an->function.body;
             rf->returnType = an->function.returnType;
@@ -93,15 +101,17 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
           bool writeOk;
           if (i->data.store.isConst) {
             if (canon)
-              semSetConstCanon(m->env, canon, target->nameHash, value);
+              semSetConstCanon(frame.env, canon, target->nameHash, value);
             else
-              semSetConst(m->env, name, value);
+              semSetConst(frame.env, name, value);
             writeOk = true;
           } else {
             /* semIsConst = semFind penuh tiap store; jalur canon
-             * melompati intern + hash string (loop panas). */
-            writeOk = !(name && (canon ? semIsConstCanon(m->env, canon, target->nameHash)
-                                       : semIsConst(m->env, name)));
+             * melompati intern + hash string (loop panas). Cek pada
+             * frame env (bukan env caller) agar const parameter/local
+             * di fungsi ini ikut terkunci. */
+            writeOk = !(name && (canon ? semIsConstCanon(frame.env, canon, target->nameHash)
+                                       : semIsConst(frame.env, name)));
           }
           if (writeOk) {
             machineSet(&frame, target, value);

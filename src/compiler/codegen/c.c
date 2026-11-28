@@ -190,6 +190,18 @@ static void emitAstInts(FILE *fp, int id, const char *member, const int *items,
   fprintf(fp, " n->ast[%d].%s = p; }\n", id, member);
 }
 
+static void emitAstBools(FILE *fp, int id, const char *member, const bool *items,
+                         int length) {
+  if (!items || length <= 0) {
+    fprintf(fp, "  n->ast[%d].%s = NULL;\n", id, member);
+    return;
+  }
+  fprintf(fp, "  { bool *p = gccalloc(%d, sizeof(bool));", length);
+  for (int i = 0; i < length; i++)
+    fprintf(fp, " p[%d] = %s;", i, items[i] ? "true" : "false");
+  fprintf(fp, " n->ast[%d].%s = p; }\n", id, member);
+}
+
 static void emitAstDeclList(FILE *fp, int id, const char *member,
                             AstDeclaration *list) {
   int count = 0;
@@ -403,6 +415,8 @@ static void emitAstNode(FILE *fp, int id, AstNode *a) {
     fprintf(fp, "  n->ast[%d].function.name = %d;\n", id, a->function.name);
     emitAstInts(fp, id, "function.params", a->function.params,
                 a->function.paramLength);
+    emitAstBools(fp, id, "function.paramConst", a->function.paramConst,
+                 a->function.paramLength);
     fprintf(fp, "  n->ast[%d].function.paramLength = %d;\n", id,
             a->function.paramLength);
     fprintf(fp, "  n->ast[%d].function.body = %d;\n", id, a->function.body);
@@ -633,11 +647,21 @@ static void emitInstruction(CGen *g, IRInstruction *i, const char *env, const ch
       emitValue(g, NULL, i->data.store.value, env);
       fputs(";\n", fp);
     } else if (i->data.store.target && i->data.store.target->data.name) {
-      fprintf(fp, "  rupa_set(%s, ", env);
+      /* Store nama biasa lewat helper const-aware: deklarasi const
+       * mengunci slot, store berikutnya ke slot terkunci = ConstError
+       * (lokasi dari node assignment asal store). */
+      int line = 0, row = 0;
+      if (g->ast && i->data.store.nodeId >= 0 &&
+          i->data.store.nodeId < g->ast->length) {
+        line = g->ast->ast[i->data.store.nodeId].line;
+        row = g->ast->ast[i->data.store.nodeId].row;
+      }
+      fprintf(fp, "  if (!rupa_store(%s, ", env);
       cstr(fp, i->data.store.target->data.name);
       fputs(", ", fp);
       emitValue(g, NULL, i->data.store.value, env);
-      fprintf(fp, ", %s);\n", i->data.store.isConst ? "true" : "false");
+      fprintf(fp, ", %s, %s, %d, %d)) return valueNull();\n",
+              i->data.store.isConst ? "true" : "false", err, line, row);
     }
     break;
   case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD: {
@@ -832,17 +856,18 @@ static void emitHelpers(CGen *g) {
   fputs("#include <rupa.h>\n\n", fp);
   fputs("static RuntimeValue rupa_get(RuntimeEnv *env, const char *name) { RuntimeValue v=valueNull(); semGet(env,name,&v); return v; }\n", fp);
   fputs("static void rupa_set(RuntimeEnv *env,const char *name,RuntimeValue v,bool c){ if(c) semSetConst(env,name,v); else semSet(env,name,v); }\n", fp);
+  fputs("static bool rupa_store(RuntimeEnv *env,const char *name,RuntimeValue v,bool c,Error *e,int line,int row){ if(c){semSetConst(env,name,v);return true;} if(semIsConst(env,name)){ if(e){ static char msg[256]; snprintf(msg,sizeof(msg),\"cannot reassign const variable '%s'\",name?name:\"?\"); ErrorInfo info; memset(&info,0,sizeof(info)); info.code=\"ConstError\"; info.message=msg; info.line=line; info.row=row; info.type=ERR_TYPE_MISMATCH; addError(e,info);} return false;} semSet(env,name,v);return true; }\n", fp);
   fputs("static RuntimeValue rupa_binary(const char *op,RuntimeValue a,RuntimeValue b,Error *e){ bool ok=false; RuntimeValue v=valueBinaryApply(op,a,b,&ok); if(!ok&&e) addRuntimeError(e,ERR_TYPE_MISMATCH,op,\"invalid operands\"); return v; }\n", fp);
   fputs("static RuntimeValue rupa_neg(RuntimeValue v){ if(v.type==VALUE_NUMBER)return valueNumber(-v.as.number); if(v.type==VALUE_DECIMAL)return valueDecimal(-v.as.decimal); return valueNull(); }\n", fp);
   fputs("static RuntimeValue valueCompare(const char *op,RuntimeValue a,RuntimeValue b){ bool r=false; if(!strcmp(op,\"==\"))r=valueEquals(a,b); else if(!strcmp(op,\"!=\"))r=!valueEquals(a,b); else if((a.type==VALUE_NUMBER||a.type==VALUE_DECIMAL)&&(b.type==VALUE_NUMBER||b.type==VALUE_DECIMAL)){double x=a.type==VALUE_DECIMAL?a.as.decimal:(double)a.as.number,y=b.type==VALUE_DECIMAL?b.as.decimal:(double)b.as.number; if(!strcmp(op,\"<\"))r=x<y; else if(!strcmp(op,\"<=\"))r=x<=y; else if(!strcmp(op,\">\"))r=x>y; else if(!strcmp(op,\">=\"))r=x>=y;} return valueBoolean(r); }\n", fp);
   fputs("static const char *rupa_param_name(Node *node,int id){ if(!node||id<0||id>=node->length)return NULL; AstNode *a=&node->ast[id]; if(a->type==NODE_IDENTIFIER)return a->identifier.name; if(a->type==NODE_LITERAL_ID)return a->string.value; if(a->type==NODE_ANNOTATION){int name=a->annotation.name; if(name>=0&&name<node->length&&node->ast[name].type==NODE_IDENTIFIER)return node->ast[name].identifier.name;} return NULL; }\n", fp);
   fputs("static RuntimeValue rupa_call_value(RuntimeValue fn,RuntimeEnv *env,Error *e,size_t n,RuntimeValue *a){\n", fp);
   fputs("  if(fn.type==VALUE_NATIVE_FUNCTION&&fn.as.nativeFunc){ struct RuntimeNativeFunction *f=fn.as.nativeFunc; int argc=(int)n+(f->hasReceiver?1:0); RuntimeValue *argv=calloc(argc?argc:1,sizeof(*argv)); int off=0; if(f->hasReceiver){argv[0]=f->receiver?*f->receiver:valueNull();off=1;} for(size_t i=0;i<n;i++)argv[i+off]=a[i]; InterpreterResult r=f->func(argc,argv,env,e); free(argv); return r.value; }\n", fp);
-  fputs("  if(fn.type==VALUE_FUNCTION&&fn.as.function){ RuntimeFunction *f=fn.as.function; RuntimeEnv *local=semCreateEnv(f->closure); if(!local)return valueNull(); int argc=(int)n; if(argc>f->paramLength)argc=f->paramLength; for(int i=0;i<argc;i++){const char *pn=rupa_param_name(f->node,f->params[i]); if(pn)semSet(local,pn,a[i]);} InterpreterResult r=interpretNode(f->node,f->body,local,e); const char *fname=NULL; if(f->name>=0&&f->name<f->node->length){AstNode *nn=&f->node->ast[f->name]; if(nn->type==NODE_IDENTIFIER)fname=nn->identifier.name; else if(nn->type==NODE_LITERAL_ID)fname=nn->string.value;} if(r.flow==FLOW_RETURN&&f->returnType>=0){char typeName[256]; if(formatAstTypeName(f->node,f->returnType,typeName,sizeof(typeName))){ if(!strcmp(typeName,\"void\")){ if(r.value.type!=VALUE_NULL&&e)addRuntimeError(e,ERR_TYPE_MISMATCH,fname?fname:\"?\",\"function is void and cannot return a value\"); } else if(r.value.type!=VALUE_NULL){ analyzerCheckReturnType(fname,typeName,r.value,e); } } } return r.value; }\n", fp);
+  fputs("  if(fn.type==VALUE_FUNCTION&&fn.as.function){ RuntimeFunction *f=fn.as.function; RuntimeEnv *local=semCreateEnv(f->closure); if(!local)return valueNull(); int argc=(int)n; if(argc>f->paramLength)argc=f->paramLength; for(int i=0;i<argc;i++){const char *pn=rupa_param_name(f->node,f->params[i]); if(pn){ if(f->paramConst&&f->paramConst[i]) semSetConst(local,pn,a[i]); else semSet(local,pn,a[i]); }} InterpreterResult r=interpretNode(f->node,f->body,local,e); const char *fname=NULL; if(f->name>=0&&f->name<f->node->length){AstNode *nn=&f->node->ast[f->name]; if(nn->type==NODE_IDENTIFIER)fname=nn->identifier.name; else if(nn->type==NODE_LITERAL_ID)fname=nn->string.value;} if(r.flow==FLOW_RETURN&&f->returnType>=0){char typeName[256]; if(formatAstTypeName(f->node,f->returnType,typeName,sizeof(typeName))){ if(!strcmp(typeName,\"void\")){ if(r.value.type!=VALUE_NULL&&e)addRuntimeError(e,ERR_TYPE_MISMATCH,fname?fname:\"?\",\"function is void and cannot return a value\"); } else if(r.value.type!=VALUE_NULL){ analyzerCheckReturnType(fname,typeName,r.value,e); } } } return r.value; }\n", fp);
   fputs("  if(e)addRuntimeError(e,ERR_INVALID_CALL,\"function\",\"value is not callable\"); return valueNull();\n}\n", fp);
   fputs("static RuntimeValue rupa_call(RuntimeValue callee,RuntimeEnv *env,Error *e,size_t n,RuntimeValue *a){ return rupa_call_value(callee,env,e,n,a); }\n", fp);
   fputs("static RuntimeValue rupa_call_named(const char *name,RuntimeEnv *env,Error *e,size_t n,RuntimeValue *a){ RuntimeValue fn=valueNull(); if(name)semGet(env,name,&fn); if(fn.type==VALUE_NATIVE_FUNCTION||fn.type==VALUE_FUNCTION)return rupa_call_value(fn,env,e,n,a); if(name&&!strcmp(name,\"print\")){bool streamed=false;printRenderArgs(a,(int)n,env,e,stdout,false,&streamed);return valueNull();} if(e)addRuntimeError(e,ERR_INVALID_CALL,\"function\",name?name:\"value is not callable\"); return valueNull(); }\n", fp);
-  fputs("static void rupa_bind_function(RuntimeEnv *env,const char *name,Node *ast){ if(!env||!name||!ast)return; for(int ni=0;ni<ast->length;ni++){ AstNode *an=&ast->ast[ni]; if(an->type!=NODE_FUNCTION_DECL)continue; const char *dn=NULL; if(an->function.name>=0&&an->function.name<ast->length){AstNode *nn=&ast->ast[an->function.name]; if(nn->type==NODE_IDENTIFIER)dn=nn->identifier.name; else if(nn->type==NODE_LITERAL_ID)dn=nn->string.value;} if(!dn||strcmp(dn,name))continue; RuntimeFunction *rf=gccalloc(1,sizeof(*rf)); if(!rf)return; rf->node=ast; rf->name=an->function.name; rf->params=an->function.params; rf->paramLength=an->function.paramLength; rf->body=an->function.body; rf->returnType=an->function.returnType; rf->closure=env; semSet(env,name,valueFunction(rf)); return; } }\n", fp);
+  fputs("static void rupa_bind_function(RuntimeEnv *env,const char *name,Node *ast){ if(!env||!name||!ast)return; for(int ni=0;ni<ast->length;ni++){ AstNode *an=&ast->ast[ni]; if(an->type!=NODE_FUNCTION_DECL)continue; const char *dn=NULL; if(an->function.name>=0&&an->function.name<ast->length){AstNode *nn=&ast->ast[an->function.name]; if(nn->type==NODE_IDENTIFIER)dn=nn->identifier.name; else if(nn->type==NODE_LITERAL_ID)dn=nn->string.value;} if(!dn||strcmp(dn,name))continue; RuntimeFunction *rf=gccalloc(1,sizeof(*rf)); if(!rf)return; rf->node=ast; rf->name=an->function.name; rf->params=an->function.params; rf->paramConst=an->function.paramConst; rf->paramLength=an->function.paramLength; rf->body=an->function.body; rf->returnType=an->function.returnType; rf->closure=env; semSet(env,name,valueFunction(rf)); return; } }\n", fp);
   fputs("static RuntimeValue rupa_member_get(RuntimeValue o,const char *k,Error *e){ RuntimeValue v=valueNull(); if(o.type==VALUE_OBJECT)valueObjectGet(o,k,&v); else if(o.type==VALUE_ARRAY&&!strcmp(k,\"length\"))v=valueNumber(o.as.array.length); else if(o.type==VALUE_STRING&&!strcmp(k,\"length\"))v=valueNumber(o.as.string?(long long)strlen(o.as.string):0); else if(e)addRuntimeError(e,ERR_TYPE_MISMATCH,\"object\",\"member access on non-object\"); return v; }\n", fp);
   fputs("static RuntimeValue rupa_member_set(RuntimeValue o,const char *k,RuntimeValue v,Error *e){ if(o.type==VALUE_OBJECT){valueObjectSet(&o,k,v);return o;} if(e)addRuntimeError(e,ERR_TYPE_MISMATCH,\"object\",\"member assignment on non-object\"); return o; }\n", fp);
   fputs("static RuntimeValue rupa_index_get(RuntimeValue a,RuntimeValue i,Error *e){ if(a.type==VALUE_ARRAY&&i.type==VALUE_NUMBER&&i.as.number>=0&&i.as.number<a.as.array.length)return a.as.array.items[i.as.number]; if(a.type==VALUE_PTR){bool fatal=false; RuntimeValue v=memoryPtrGet(a,i,e,&fatal);return v;} return valueNull(); }\n", fp);
@@ -871,7 +896,10 @@ static void emitFunction(CGen *g, const IRFunction *fn) {
   fputs("  RuntimeEnv *env = semCreateEnv(parent);\n  if (!env) return valueNull();\n",fp);
   for(size_t p=0;p<fn->param_count;p++){
     IRValue *v=fn->params[p];
-    if(v&&v->data.name){ fprintf(fp,"  if (argc > %zu) semSet(env, ",p); cstr(fp,v->data.name); fprintf(fp,", argv[%zu]);\n",p); }
+    if(v&&v->data.name){
+      const char *setter=(fn->param_const&&fn->param_const[p])?"semSetConst":"semSet";
+      fprintf(fp,"  if (argc > %zu) %s(env, ",p,setter); cstr(fp,v->data.name); fprintf(fp,", argv[%zu]);\n",p);
+    }
   }
   for(size_t i=0;i<g->temps.count;i++) fprintf(fp,"  RuntimeValue %s = valueNull();\n",tempName(g->temps.items[i]));
   for(IRBlock *b=fn->first_block;b;b=b->next){

@@ -67,6 +67,7 @@ InterpreterResult interpretFunction(Node *node, AstNode *ast, RuntimeEnv *env, E
   function->node = node;
   function->name = ast->function.name;
   function->params = ast->function.params;
+  function->paramConst = ast->function.paramConst;
   function->paramLength = ast->function.paramLength;
   function->body = ast->function.body;
   function->returnType = ast->function.returnType;

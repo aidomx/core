@@ -440,7 +440,12 @@ InterpreterResult interpretCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
     InterpreterResult arg = interpretNode(node, ast->call.args[i], env, error);
     if (arg.flow != FLOW_NORMAL) return arg;
     const char *name = paramName(function->node, function->params[i]);
-    if (name) semSet(local, name, arg.value);
+    if (name) {
+      if (function->paramConst && function->paramConst[i])
+        semSetConst(local, name, arg.value);
+      else
+        semSet(local, name, arg.value);
+    }
   }
 
   /* this binding (design/new_class.txt langkah 2): member call pada
@@ -527,7 +532,12 @@ InterpreterResult interpretCallValue(RuntimeValue fn, RuntimeValue *args, int ar
     int count = argc < function->paramLength ? argc : function->paramLength;
     for (int i = 0; i < count; i++) {
       const char *name = paramName(function->node, function->params[i]);
-      if (name) semSet(local, name, args[i]);
+      if (name) {
+        if (function->paramConst && function->paramConst[i])
+          semSetConst(local, name, args[i]);
+        else
+          semSet(local, name, args[i]);
+      }
     }
 
     InterpreterResult result =

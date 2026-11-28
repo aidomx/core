@@ -223,6 +223,7 @@ void fmtFunctionDecl(Formatter *f, Node *node, int id) {
   fmtChar(f, '(');
   for (int i = 0; i < n->function.paramLength; i++) {
     if (i > 0) fmtStr(f, ", ");
+    if (n->function.paramConst && n->function.paramConst[i]) fmtStr(f, "const ");
     fmtNode(f, node, n->function.params[i]);
   }
   fmtChar(f, ')');
