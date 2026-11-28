@@ -73,6 +73,8 @@ family (`dupl/compare`) **bukan bagian** yang dihapus — mereka lapisan
 byte rendah di atas handle dan tetap didokumentasikan di
 `docs/syntax/builtins.md`.
 
-`dupin`/`maxdupin` (prekursor `dupl`) masih berfungsi di runtime,
-namun **tidak di-expose di docs** — gunakan `dupl(str)` / `dupl(str, n)`
-yang dispatch by arity (lihat `design/str_memory.txt` S3).
+`dupin`/`maxdupin` (prekursor `dupl`) dan `pincmp` (prekursor
+`compare`) **sudah dihapus** dari runtime (2026-11-28). Gunakan
+`dupl(str)` / `dupl(str, n)` yang dispatch by arity, dan
+`compare(a, b)` / `compare(a, b, n)` (lihat `design/str_memory.txt`
+S3/S4).
