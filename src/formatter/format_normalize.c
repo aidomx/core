@@ -2,6 +2,7 @@
 
 #include "format_object.h"
 #include "format_scan.h"
+#include "format_space.h"
 
 /*
  * Source normalization for the formatter.
@@ -23,11 +24,55 @@
 /* Source compliance                                                          */
 /* ========================================================================== */
 
+/*
+ * Apakah baris [start, end) berakhir dengan `:` pembuka body (colon-form)?
+ * Komentar ekor baris diabaikan supaya `x = 1 // catatan:` tidak dianggap
+ * header.
+ */
+static bool fmtLineEndsWithColon(const char *s, size_t start, size_t end) {
+  size_t codeEnd = end;
+  bool str = false;
+  bool esc = false;
+  char quote = 0;
+
+  for (size_t i = start; i < end; i++) {
+    char ch = s[i];
+    char nx = (i + 1 < end) ? s[i + 1] : 0;
+
+    if (str) {
+      if (esc)
+        esc = false;
+      else if (ch == '\\')
+        esc = true;
+      else if (ch == quote)
+        str = false;
+      continue;
+    }
+
+    if (ch == '"' || ch == '\'') {
+      str = true;
+      quote = ch;
+      continue;
+    }
+
+    if (ch == '#' || (ch == '/' && (nx == '/' || nx == '*'))) {
+      codeEnd = i;
+      break;
+    }
+  }
+
+  while (codeEnd > start && isspace((unsigned char)s[codeEnd - 1]))
+    codeEnd--;
+
+  return codeEnd > start && s[codeEnd - 1] == ':';
+}
+
 bool fmtSourceConfigCompliant(const char *src, size_t len, const FormatterConfig *c) {
   if (!src || !c) return true;
 
   int depth = 0;
   int lineDepth = 0;
+  int colonDepth = 0;
   int emptyRun = 0;
   bool inString = false;
   char quote = 0;
@@ -106,7 +151,7 @@ bool fmtSourceConfigCompliant(const char *src, size_t len, const FormatterConfig
       } else {
         emptyRun = 0;
 
-        int expectedDepth = lineDepth;
+        int expectedDepth = lineDepth + colonDepth;
 
         if (src[p] == '}') {
           expectedDepth = lineDepth > 0 ? lineDepth - 1 : 0;
@@ -142,6 +187,7 @@ bool fmtSourceConfigCompliant(const char *src, size_t len, const FormatterConfig
         }
       }
 
+      colonDepth = fmtLineEndsWithColon(src, (size_t)lineStart, i) ? colonDepth + 1 : 0;
       lineStart = (int)i + 1;
       lineDepth = depth;
       continue;
@@ -223,6 +269,22 @@ bool fmtSourceConfigCompliant(const char *src, size_t len, const FormatterConfig
     i = close;
   }
 
+  /*
+   * Spasi antar-token (operator, koma) juga bagian dari kontrak
+   * formatter: sumber yang indentasinya sudah rapi tapi masih menulis
+   * `x=1` tetap harus diformat.
+   */
+  size_t spacedLen = 0;
+  char *spaced = fmtNormalizeSpaces(src, len, &spacedLen);
+
+  if (!spaced) return true;
+
+  bool spacedSame = spacedLen == len && memcmp(spaced, src, len) == 0;
+
+  free(spaced);
+
+  if (!spacedSame) return false;
+
   return true;
 }
 
@@ -260,7 +322,7 @@ char *fmtNormalizeSource(const char *src, size_t len, const FormatterConfig *c, 
   bool esc = false;
   bool lineComment = false;
   bool blockComment = false;
-  bool previousColonLine = false;
+  int colonDepth = 0;
 
   char quote = 0;
 
@@ -304,15 +366,14 @@ char *fmtNormalizeSource(const char *src, size_t len, const FormatterConfig *c, 
 
     emptyRun = 0;
 
-    int expected = depth;
+    /*
+     * Body colon-form (`for x < 3:` / `if x:`) mengindentasi SATU
+     * statement berikutnya; rantai header bersarang menambah satu level
+     * per baris (`for i < 3:` lalu `for j < 2:` → 2 level).
+     */
+    int expected = depth + colonDepth;
 
     if (work[p] == '}') expected = depth > 0 ? depth - 1 : 0;
-
-    /*
-     * Colon-form statements (`if x:` etc.) do not define block indentation
-     * in this source normalizer.
-     */
-    if (previousColonLine && depth == 0 && bracket == 0) expected = -1;
 
     if (lineInsideBlockComment) expected = -1;
 
@@ -455,15 +516,12 @@ char *fmtNormalizeSource(const char *src, size_t len, const FormatterConfig *c, 
     lineComment = false;
 
     /*
-     * Detect colon-form continuation for the next physical line.
+     * Deteksi header colon-form untuk baris berikutnya. Baris continuation
+     * di dalam `[...]` dan isi blok komentar tidak dihitung.
      */
-    size_t q = end;
-
-    while (q > line && isspace((unsigned char)work[q - 1])) {
-      q--;
+    if (bracket == 0 && !lineInsideBlockComment) {
+      colonDepth = fmtLineEndsWithColon(work, line, end) ? colonDepth + 1 : 0;
     }
-
-    previousColonLine = q > line && work[q - 1] == ':';
 
     line = end + (end < normalizedLen ? 1 : 0);
   }
@@ -490,7 +548,19 @@ char *fmtNormalizeSource(const char *src, size_t len, const FormatterConfig *c, 
   }
 
   out[w] = '\0';
-  *outLen = w;
 
-  return out;
+  /*
+   * Pass terakhir: spasi antar-token (`x=1` → `x = 1`, `f(a,b)` →
+   * `f(a, b)`, `for j=i;` → `for j = i;`).
+   */
+  size_t spacedLen = 0;
+  char *spaced = fmtNormalizeSpaces(out, w, &spacedLen);
+
+  free(out);
+
+  if (!spaced) return NULL;
+
+  *outLen = spacedLen;
+
+  return spaced;
 }

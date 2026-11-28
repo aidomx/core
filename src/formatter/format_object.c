@@ -228,10 +228,32 @@ char *fmtObjectInlineSource(const char *src, size_t len, size_t open, size_t clo
  * accidentally destroying the newlines belonging to a nested object that
  * itself could not be collapsed.
  */
+/*
+ * Buffer `cur` tumbuh ketika object inline menjadi lebih panjang dari
+ * sumbernya (`{a:1}` -> `{ a: 1 }`). Tanpa perluasan ini penulisan
+ * melewati alokasi awal (len + 1) dan merusak heap.
+ */
+static char *fmtGrowBuffer(char *buf, size_t *cap, size_t need) {
+  if (need <= *cap) return buf;
+
+  size_t next = *cap ? *cap : 64;
+
+  while (next < need)
+    next *= 2;
+
+  char *tmp = realloc(buf, next);
+
+  if (!tmp) return NULL;
+
+  *cap = next;
+  return tmp;
+}
+
 char *fmtCollapseObjects(const char *src, size_t len, const FormatterConfig *c, size_t *outLen) {
   if (!src || !c || !outLen) return NULL;
 
-  char *cur = malloc(len + 1);
+  size_t cap = len + 1;
+  char *cur = malloc(cap);
 
   if (!cur) return NULL;
 
@@ -398,14 +420,34 @@ char *fmtCollapseObjects(const char *src, size_t len, const FormatterConfig *c, 
         }
 
         size_t oldEnd = close + 1;
+        size_t need = curLen - (oldEnd - i) + inlineLen + 1;
 
-        memmove(cur + i, inlineObject, inlineLen);
+        char *grown = fmtGrowBuffer(cur, &cap, need);
+
+        if (!grown) {
+          free(inlineObject);
+          free(cur);
+          return NULL;
+        }
+
+        cur = grown;
 
         size_t newEnd = i + inlineLen;
+        size_t tailLen = curLen - oldEnd;
 
-        memmove(cur + newEnd, cur + oldEnd, curLen - oldEnd + 1);
+        /*
+         * Saat object memanjang, ekor baris harus dipindah LEBIH DULU:
+         * menulis inlineObject di posisi lama akan menimpa ekor itu.
+         */
+        if (newEnd > oldEnd) {
+          memmove(cur + newEnd, cur + oldEnd, tailLen + 1);
+          memcpy(cur + i, inlineObject, inlineLen);
+        } else {
+          memcpy(cur + i, inlineObject, inlineLen);
+          memmove(cur + newEnd, cur + oldEnd, tailLen + 1);
+        }
 
-        curLen -= oldEnd - newEnd;
+        curLen = curLen - (oldEnd - i) + inlineLen;
 
         cur[curLen] = '\0';
 
@@ -433,13 +475,30 @@ char *fmtCollapseObjects(const char *src, size_t len, const FormatterConfig *c, 
         size_t oldLen = oldEnd - i;
 
         if (inlineLen != oldLen || memcmp(cur + i, inlineObject, inlineLen) != 0) {
-          memmove(cur + i, inlineObject, inlineLen);
+          size_t need = curLen - oldLen + inlineLen + 1;
+
+          char *grown = fmtGrowBuffer(cur, &cap, need);
+
+          if (!grown) {
+            free(inlineObject);
+            free(cur);
+            return NULL;
+          }
+
+          cur = grown;
 
           size_t newEnd = i + inlineLen;
+          size_t tailLen = curLen - oldEnd;
 
-          memmove(cur + newEnd, cur + oldEnd, curLen - oldEnd + 1);
+          if (newEnd > oldEnd) {
+            memmove(cur + newEnd, cur + oldEnd, tailLen + 1);
+            memcpy(cur + i, inlineObject, inlineLen);
+          } else {
+            memcpy(cur + i, inlineObject, inlineLen);
+            memmove(cur + newEnd, cur + oldEnd, tailLen + 1);
+          }
 
-          curLen -= oldEnd - newEnd;
+          curLen = curLen - oldLen + inlineLen;
           cur[curLen] = '\0';
 
           changed = true;
