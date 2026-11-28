@@ -25,8 +25,10 @@ bool readfile(const char *path, Buffer *buffer) {
   size_t fileSize = (size_t)end;
   rewind(file);
 
-  if (fileSize >= (size_t)buffer->capacity) {
-    fprintf(stderr, "File %s is greater than buffer size.\n", path);
+  /* Buffer source tumbuh sesuai ukuran file; batas hanya INT_MAX karena
+   * Buffer.length/capacity bertipe int. */
+  if (fileSize > (size_t)INT_MAX - 1 || !bufferReserve(buffer, fileSize + 1)) {
+    fprintf(stderr, "File %s is too large.\n", path);
     fclose(file);
     return false;
   }

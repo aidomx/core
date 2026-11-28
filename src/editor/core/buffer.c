@@ -8,6 +8,35 @@ Buffer *createBuffer(int capacity) {
   return buf;
 }
 
+/* bufferReserve — pastikan buffer muat `need` byte. Kapasitas digandakan
+ * agar pertumbuhan source besar tetap O(n), dan dibatasi INT_MAX karena
+ * length/capacity Buffer bertipe int. */
+bool bufferReserve(Buffer *buffer, size_t need) {
+  if (!buffer || need == 0)
+    return false;
+  if (buffer->value && need <= (size_t)buffer->capacity)
+    return true;
+  if (need > (size_t)INT_MAX)
+    return false;
+
+  size_t cap = buffer->value && buffer->capacity > 0 ? (size_t)buffer->capacity : 1;
+  while (cap < need) {
+    if (cap > (size_t)INT_MAX / 2) {
+      cap = need;
+      break;
+    }
+    cap *= 2;
+  }
+
+  char *grown = gcrealloc(buffer->value, cap);
+  if (!grown)
+    return false;
+
+  buffer->value = grown;
+  buffer->capacity = (int)cap;
+  return true;
+}
+
 void insertChar(ReplState *repl, char c) {
   if (!repl)
     return;

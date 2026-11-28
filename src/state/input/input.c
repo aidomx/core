@@ -11,6 +11,37 @@ static int findNewStart(History *h, int start, int end) {
   return currentStart;
 }
 
+/* inputReserve — pastikan content muat `need` byte (termasuk NUL).
+ * contentCapacity tidak direset oleh clearInput agar state yang dipakai
+ * ulang tidak mengalokasikan ulang dari nol. */
+bool inputReserve(Input *input, size_t need) {
+  if (!input || need == 0)
+    return false;
+  if (input->content && need <= (size_t)input->contentCapacity)
+    return true;
+  if (need > (size_t)INT_MAX)
+    return false;
+
+  size_t cap = input->content && input->contentCapacity > 0
+                   ? (size_t)input->contentCapacity
+                   : (size_t)MAX_BUFFER_SIZE;
+  while (cap < need) {
+    if (cap > (size_t)INT_MAX / 2) {
+      cap = need;
+      break;
+    }
+    cap *= 2;
+  }
+
+  char *grown = gcrealloc(input->content, cap);
+  if (!grown)
+    return false;
+
+  input->content = grown;
+  input->contentCapacity = (int)cap;
+  return true;
+}
+
 Input *addToInput(State *state) {
   if (!state) return NULL;
 
@@ -23,8 +54,8 @@ Input *addToInput(State *state) {
     char *buffer = h->entries[i];
     size_t len = strlen(buffer);
 
-    if (len + input->length + 2 >= MAX_BUFFER_SIZE) {
-      fprintf(stderr, "Buffer overflow detection!\n");
+    if (!inputReserve(input, (size_t)input->length + len + 2)) {
+      fprintf(stderr, "Input is too large.\n");
       return NULL;
     }
 

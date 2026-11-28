@@ -5,6 +5,7 @@ Input *createInput(int capacity) {
   input->capacity = capacity;
   /*input->buffer = gcmall(MAX_BUFFER_SIZE * sizeof(char));*/
   input->content = gcmall(MAX_BUFFER_SIZE * sizeof(char));
+  input->contentCapacity = input->content ? MAX_BUFFER_SIZE : 0;
   /*if (!input->buffer) {*/
   /*free(input->buffer);*/
   /*return NULL;*/
