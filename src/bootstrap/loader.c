@@ -197,6 +197,14 @@ int loaderParse(int length, const char *argv[], Loader *ld) {
       return 0;
     }
 
+    /* `-` = baca program dari stdin (heredoc/pipe)*/
+    if (strcmp(a, "-") == 0) {
+      ld->cmd = CMD_EXEC;
+      ld->token = a;
+      ld->exec_stdin = true;
+      return 0;
+    }
+
     if (strcmp(a, "-e") == 0) {
       ld->cmd = CMD_EXEC;
       ld->token = a;
