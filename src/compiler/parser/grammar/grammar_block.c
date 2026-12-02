@@ -48,6 +48,7 @@ int grammarParseKeywordBody(Request *r, int bodyStart, int limit, int *next) {
   int end = grammarLineEnd(t, bodyStart);
   if (end > limit)
     end = limit;
+  end = grammarCloseLineSpan(t, bodyStart, end, limit);
 
   /* Some smart-lexer constructs keep a brace handler on one token line even
    * though the original source contains physical newlines. For a ':' body,

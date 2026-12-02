@@ -55,6 +55,7 @@ int grammarParseStatement(Request *r, int *pos, int limit) {
   int a = *pos, b = grammarLineEnd(t, a);
   g_parser_token = &t->data[a];
   if (b > limit) b = limit;
+  b = grammarCloseLineSpan(t, a, b, limit);
 
   /* Separator statement satu baris: parse bagian sebelum `;`/`,` lalu
    * lanjutkan SETELAHNYA (baris sama, statement berikutnya). Statement

@@ -24,6 +24,46 @@ int grammarLineEnd(Token *t, int i) {
   return i;
 }
 
+/* Perpanjang batas statement `b` (hasil grammarLineEnd) sampai semua
+ * kurung/kurawal/siku yang dibuka di [a,b) tertutup.
+ *
+ * Lexer sudah menyerap NEWLINE di dalam `()`, `[]`, dan object literal,
+ * tetapi grammarLineEnd tetap memotong saat nomor baris berubah karena
+ * token tidak menyimpan NEWLINE. Akibatnya `g({\n a: 1\n})` berhenti di
+ * `a`: sisa object dibaca sebagai statement liar (SyntaxError). Helper ini
+ * mengembalikan posisi setelah penutup terluar, atau `limit` bila tidak
+ * seimbang (biar parser melaporkan errornya). */
+int grammarCloseLineSpan(Token *t, int a, int b, int limit) {
+  if (!t || a < 0 || b < a)
+    return b;
+  if (b > limit)
+    b = limit;
+
+  int depth = 0;
+  for (int i = a; i < b; i++) {
+    TokenType q = t->data[i].type;
+    if (q == LPAREN || q == LBRACE || q == LBLOCK)
+      depth++;
+    else if ((q == RPAREN || q == RBRACE || q == RBLOCK) && depth > 0)
+      depth--;
+  }
+  if (depth == 0)
+    return b;
+
+  while (b < limit) {
+    TokenType q = t->data[b].type;
+    if (q == LPAREN || q == LBRACE || q == LBLOCK) {
+      depth++;
+    } else if (q == RPAREN || q == RBRACE || q == RBLOCK) {
+      depth--;
+      if (depth == 0)
+        return b + 1;
+    }
+    b++;
+  }
+  return b;
+}
+
 int grammarMatchClose(Token *t, int open, int end, TokenType l, TokenType r) {
   int d = 0;
   for (int i = open; i < end; i++) {
