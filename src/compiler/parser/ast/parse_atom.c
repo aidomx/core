@@ -103,6 +103,27 @@ static int parseInterpExpr(const char *exprSrc, Request *req) {
   return map[exprId];
 }
 
+/* Buat part teks literal interpolasi. Escape `\{` / `\}` dibuka di sini
+ * supaya kurung kurawal bisa ditulis sebagai teks biasa. */
+static int createInterpText(Request *req, const char *text, int len) {
+  char *buf = gcmall((size_t)len + 3);
+  if (!buf) return -1;
+  int out = 0;
+  buf[out++] = '"';
+  for (int k = 0; k < len; k++) {
+    if (text[k] == '\\' && k + 1 < len && (text[k + 1] == '{' || text[k + 1] == '}')) {
+      buf[out++] = text[++k];
+    } else {
+      buf[out++] = text[k];
+    }
+  }
+  buf[out++] = '"';
+  buf[out] = '\0';
+  int id = createString(req->node, buf, NODE_STRING);
+  gcfree(buf);
+  return id;
+}
+
 /**
  * Try to parse a string token as string interpolation.
  * Detects {{ expr }} (expression) and { name } (variable) patterns.
@@ -157,16 +178,7 @@ static int tryParseStringInterp(Request *req, DataToken *data) {
     if (inner[i] == '{' && i + 1 < innerLen && inner[i + 1] == '{') {
       /* Push any preceding text as string literal */
       if (textStart < i) {
-        int tlen = i - textStart;
-        char *buf = gcmall(tlen + 3); /* +2 for quotes +1 for null */
-        if (!buf) return -1;
-        buf[0] = '"';
-        memcpy(buf + 1, inner + textStart, tlen);
-        buf[tlen + 1] = '"';
-        buf[tlen + 2] = '\0';
-        int id = createString(req->node, buf, NODE_STRING);
-        gcfree(buf);
-        PUSH_PART(id);
+        PUSH_PART(createInterpText(req, inner + textStart, i - textStart));
       }
 
       /* Find matching }} */
@@ -174,16 +186,7 @@ static int tryParseStringInterp(Request *req, DataToken *data) {
       if (!close || close - inner >= innerLen) {
         /* No matching }}: treat rest as literal text */
         if (textStart < innerLen) {
-          int tlen = innerLen - textStart;
-          char *buf = gcmall(tlen + 3);
-          if (!buf) return -1;
-          buf[0] = '"';
-          memcpy(buf + 1, inner + textStart, tlen);
-          buf[tlen + 1] = '"';
-          buf[tlen + 2] = '\0';
-          int id = createString(req->node, buf, NODE_STRING);
-          gcfree(buf);
-          PUSH_PART(id);
+          PUSH_PART(createInterpText(req, inner + textStart, innerLen - textStart));
         }
         goto done;
       }
@@ -226,32 +229,14 @@ static int tryParseStringInterp(Request *req, DataToken *data) {
     if (inner[i] == '{') {
       /* Push any preceding text */
       if (textStart < i) {
-        int tlen = i - textStart;
-        char *buf = gcmall(tlen + 3);
-        if (!buf) return -1;
-        buf[0] = '"';
-        memcpy(buf + 1, inner + textStart, tlen);
-        buf[tlen + 1] = '"';
-        buf[tlen + 2] = '\0';
-        int id = createString(req->node, buf, NODE_STRING);
-        gcfree(buf);
-        PUSH_PART(id);
+        PUSH_PART(createInterpText(req, inner + textStart, i - textStart));
       }
 
       /* Find matching } */
       const char *close = strchr(inner + i + 1, '}');
       if (!close || close - inner >= innerLen) {
         /* No matching }: treat rest as literal */
-        int tlen = innerLen - i;
-        char *buf = gcmall(tlen + 3);
-        if (!buf) return -1;
-        buf[0] = '"';
-        memcpy(buf + 1, inner + i, tlen);
-        buf[tlen + 1] = '"';
-        buf[tlen + 2] = '\0';
-        int id = createString(req->node, buf, NODE_STRING);
-        gcfree(buf);
-        PUSH_PART(id);
+        PUSH_PART(createInterpText(req, inner + i, innerLen - i));
         goto done;
       }
 
@@ -262,18 +247,20 @@ static int tryParseStringInterp(Request *req, DataToken *data) {
       memcpy(nameBuf, inner + i + 1, nameLen);
       nameBuf[nameLen] = '\0';
 
-      /* Literal keyword di dalam { }: true/false/null bukan variable —
-      * bentuk node boolean/nullable langsung (design pola 1
-      * `print("{true}")`; sejajar parseAtom). Identifier untuk kata
-      * lain; yang bukan variable pun masih ditolong fallback
-      * evalInterpExpr di runtime (mis. `{42}`). */
-      int id;
+      /* Isi `{ ... }` boleh ekspresi penuh: `{x}`, `{x + 1}`,
+       * `{user.name}`, `{f()}`. Keyword literal dan identifier tetap
+       * ditangani lebih dulu; selain itu dicoba sebagai expression, lalu
+       * fallback ke identifier agar `{nama}` tidak pernah gagal. */
+      int id = -1;
       if (!strcmp(nameBuf, "true") || !strcmp(nameBuf, "false"))
         id = createBoolean(req->node, strcmp(nameBuf, "true") == 0);
       else if (!strcmp(nameBuf, "null"))
         id = createString(req->node, nameBuf, NODE_NULLABLE);
-      else
-        id = createId(req->node, nameBuf);
+      else {
+        id = parseInterpExpr(nameBuf, req);
+        if (id < 0)
+          id = createId(req->node, nameBuf);
+      }
       if (id >= 0) {
         gcfree(nameBuf);
         PUSH_PART(id);
@@ -304,16 +291,7 @@ static int tryParseStringInterp(Request *req, DataToken *data) {
 
   /* Push any remaining text */
   if (textStart < innerLen) {
-    int tlen = innerLen - textStart;
-    char *buf = gcmall(tlen + 3);
-    if (!buf) return -1;
-    buf[0] = '"';
-    memcpy(buf + 1, inner + textStart, tlen);
-    buf[tlen + 1] = '"';
-    buf[tlen + 2] = '\0';
-    int id = createString(req->node, buf, NODE_STRING);
-    gcfree(buf);
-    PUSH_PART(id);
+    PUSH_PART(createInterpText(req, inner + textStart, innerLen - textStart));
   }
 
 #undef PUSH_PART

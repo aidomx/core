@@ -123,6 +123,11 @@ static char *internLiteral(const char *raw) {
   return final;
 }
 
+/* Nilai string literal (unescape + strip quote) untuk key object statis
+ * `{"nama-key": ...}` — dipakai interpreter dan IR builder. Buffer hasil
+ * di-intern, jadi tidak boleh di-free pemanggil. */
+const char *literalStringValue(const char *raw) { return internLiteral(raw); }
+
 InterpreterResult interpretLiteral(Node *node, AstNode *ast) {
   (void)node;
   switch (ast->type) {

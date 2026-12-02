@@ -27,7 +27,8 @@ static RuntimeValue modLoadSource(const char *source, Error *error) {
   RuntimeValue v = valueNull();
   if (!source) return v;
 
-  if (hasDotSlash(source)) return loadModuleFileError(source, false, error);
+  if (hasDotSlash(source) || hasAtPrefix(source))
+    return loadModuleFileError(source, false, error);
 
   if (strncmp(source, "rupa.", 5) == 0) {
     const char *pkg = source + 5;
@@ -64,6 +65,12 @@ static void modAppendEntry(struct RuntimeObjectEntry **list, const char *key, Ru
  * eksekusi statement terakhir di dalam module yang dimuat. */
 static void addImportError(Error *x, int line, int row, const char *fmt, ...) {
   if (!x) return;
+  /* Loader sudah melaporkan kegagalan yang sama di lokasi import ini
+   * (lex/parse modul). Jangan tambah pesan generik kedua. */
+  for (int i = 0; i < x->size; i++)
+    if (x->info[i].code && !strcmp(x->info[i].code, "ImportError") &&
+        x->info[i].line == line && x->info[i].row == row)
+      return;
   static char message[MAX_MESSAGE_LENGTH];
   va_list args;
   va_start(args, fmt);
@@ -115,7 +122,8 @@ static void modBind(RuntimeEnv *e, const char *name, RuntimeValue v) {
 static bool modSourceIsTreeNav(const char *src) {
   if (!src) return false;
   const char *p = src;
-  if (p[0] == '.' && p[1] == '.' && p[2] == '/') p += 3;
+  if (p[0] == '@') p += 1;
+  else if (p[0] == '.' && p[1] == '.' && p[2] == '/') p += 3;
   else if (p[0] == '.' && p[1] == '/') p += 2;
   return strchr(p, '.') != NULL;
 }

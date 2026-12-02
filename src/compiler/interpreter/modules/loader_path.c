@@ -10,6 +10,64 @@
  *   loader.c         — entry: loadModuleFile/loadModuleFileError
  */
 
+/* ---- Alias per-project (`alias_paths` di .spec) ---- */
+
+#define MODULE_ALIAS_MAX 32
+
+typedef struct {
+  char *name; /* "@app" */
+  char *dir;  /* direktori absolut */
+} ModuleAliasEntry;
+
+static ModuleAliasEntry g_moduleAliases[MODULE_ALIAS_MAX];
+static int g_moduleAliasCount = 0;
+
+void moduleAliasReset(void) {
+  for (int i = 0; i < g_moduleAliasCount; i++) {
+    free(g_moduleAliases[i].name);
+    free(g_moduleAliases[i].dir);
+    g_moduleAliases[i].name = NULL;
+    g_moduleAliases[i].dir = NULL;
+  }
+  g_moduleAliasCount = 0;
+}
+
+bool moduleAliasAdd(const char *name, const char *dir) {
+  if (!name || name[0] != '@' || !name[1] || !dir || !*dir) return false;
+  if (g_moduleAliasCount >= MODULE_ALIAS_MAX) return false;
+  char *n = strdup(name);
+  char *d = strdup(dir);
+  if (!n || !d) {
+    free(n);
+    free(d);
+    return false;
+  }
+  g_moduleAliases[g_moduleAliasCount].name = n;
+  g_moduleAliases[g_moduleAliasCount].dir = d;
+  g_moduleAliasCount++;
+  return true;
+}
+
+/* Alias terpanjang yang cocok berbatas segmen: `@app` cocok untuk
+ * `@app`, `@app.main`, dan `@app/main`, bukan `@apple`. */
+static const char *moduleAliasMatch(const char *path, const char **rest) {
+  const char *best = NULL;
+  size_t bestLen = 0;
+  for (int i = 0; i < g_moduleAliasCount; i++) {
+    const char *name = g_moduleAliases[i].name;
+    size_t n = strlen(name);
+    if (strncmp(path, name, n) != 0) continue;
+    char next = path[n];
+    if (next && next != '.' && next != '/') continue;
+    if (n > bestLen) {
+      best = g_moduleAliases[i].dir;
+      bestLen = n;
+    }
+  }
+  if (best && rest) *rest = path + bestLen;
+  return best;
+}
+
 /* ---- Internal utility functions ---- */
 
 bool modFileExists(const char *path) {
@@ -62,6 +120,10 @@ char *modDirName(const char *path) {
   return buf;
 }
 
+/* Path berawalan `@` = relatif ke direktori kerja (cwd), bukan ke dir
+ * file pemanggil: `import x from @lib.util` → <cwd>/lib/util.rp. */
+bool hasAtPrefix(const char *path) { return path && path[0] == '@'; }
+
 bool hasDotSlash(const char *path) {
   if (!path || path[0] != '.') return false;
   if (path[1] == '/') return true;
@@ -111,6 +173,34 @@ static bool fileHasExportStatement(const char *path) {
 
 char *resolveDotPath(const char *module_path, const char *source_dir) {
   if (!module_path || !source_dir) return NULL;
+
+  /* `@path`: alias project (bila terdaftar) menang; tanpa alias,
+   * perilaku lama = relatif cwd. source_dir pemanggil diabaikan. */
+  if (module_path[0] == '@') {
+    const char *rest = NULL;
+    const char *aliasDir = moduleAliasMatch(module_path, &rest);
+    if (aliasDir) {
+      while (rest && (*rest == '.' || *rest == '/')) rest++;
+      char rel[PATH_MAX];
+      size_t j = 0;
+      for (const char *p = rest; p && *p && j + 1 < sizeof(rel); p++)
+        rel[j++] = (*p == '.') ? '/' : *p;
+      rel[j] = '\0';
+
+      char *mapped = rel[0] ? modJoinPath(aliasDir, rel) : strdup(aliasDir);
+      char *full = mapped ? resolveAbsModulePath(mapped) : NULL;
+      free(mapped);
+      /* Alias eksplisit: target tidak ada = ImportError, bukan fallback
+       * cwd (supaya typo alias tidak diam-diam memuat file lain). */
+      return full;
+    }
+
+    module_path++;
+    if (!module_path[0]) return NULL;
+    char cwd[1024];
+    if (!getcwd(cwd, sizeof(cwd))) return NULL;
+    source_dir = cwd;
+  }
 
   /* Dual resolution (design/ie.txt import #5): dotted path dicoba sebagai
    * file/module nyata DULU — Z yang mengekspor dirinya sendiri membuat
@@ -358,7 +448,7 @@ char *packageRootOf(const char *file_path) {
  * leaf → single entry boleh otomatis namespace (#4); via index parent →
  * member wajib ada (tree nav #5). */
 bool modSourceResolvesLeaf(const char *module_path) {
-  if (!module_path || !hasDotSlash(module_path)) return false;
+  if (!module_path || (!hasDotSlash(module_path) && !hasAtPrefix(module_path))) return false;
   char *source_dir = modDirName(g_source_file_path);
   if (!source_dir) return false;
   char *full = resolveDotPath(module_path, source_dir);

@@ -39,7 +39,7 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
     full_path = resolveAbsModulePath(module_path);
   } else {
     char *source_dir = modDirName(g_source_file_path);
-    if (hasDotSlash(module_path)) {
+    if (hasDotSlash(module_path) || hasAtPrefix(module_path)) {
       full_path = resolveDotPath(module_path, source_dir);
     } else if (strchr(module_path, '/') && strlen(module_path) > 3 &&
                strcmp(module_path + strlen(module_path) - 3, ".rp") == 0) {
@@ -157,7 +157,27 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
   lexer(state);
 
   Token *tokens = state->tokens;
-  if (!tokens || tokens->length == 0) {
+  Flags *flags = state->input->flags;
+  if (!tokens || tokens->length == 0 || (flags && flags->isWaiting)) {
+    /* Lexer gagal (mis. string tak ditutup atau operator tanpa operand di
+     * EOF). Sebelumnya token parsial tetap dieksekusi dan import menerima
+     * object setengah jadi — kegagalan baru terlihat sebagai TypeError di
+     * pemanggil. Laporkan di sini, menunjuk statement import. */
+    if (error) {
+      static char message[MAX_MESSAGE_LENGTH];
+      const char *detail = (state->error && state->error->size > 0)
+                               ? state->error->info[0].message
+                               : "incomplete input";
+      snprintf(message, sizeof(message),
+               "Cannot import '%s' — module gagal di-lex: %s", canonical, detail);
+      setRuntimeErrorLocation(caller_line, caller_row);
+      addError(error, (ErrorInfo){.file = canonical,
+                                  .code = "ImportError",
+                                  .message = message,
+                                  .line = caller_line,
+                                  .row = caller_row,
+                                  .type = ERR});
+    }
     modulePopLoading();
     return valueNull();
   }
@@ -170,6 +190,21 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
   Error *mod_error = createError(10);
 
   if (!node || node->length <= 0) {
+    if (error) {
+      static char message[MAX_MESSAGE_LENGTH];
+      const char *detail = (state->error && state->error->size > 0)
+                               ? state->error->info[0].message
+                               : "parse failed";
+      snprintf(message, sizeof(message),
+               "Cannot import '%s' — module gagal di-parse: %s", canonical, detail);
+      setRuntimeErrorLocation(caller_line, caller_row);
+      addError(error, (ErrorInfo){.file = canonical,
+                                  .code = "ImportError",
+                                  .message = message,
+                                  .line = caller_line,
+                                  .row = caller_row,
+                                  .type = ERR});
+    }
     modulePopLoading();
     return valueNull();
   }
@@ -201,7 +236,7 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
     } else {
       char *src_dir = modDirName(prev_path);
       char *mod_full = NULL;
-      if (hasDotSlash(module_path)) {
+      if (hasDotSlash(module_path) || hasAtPrefix(module_path)) {
         mod_full = resolveDotPath(module_path, src_dir);
       } else {
         char *mod_file = modResolveModulePath(module_path);

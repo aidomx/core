@@ -2,6 +2,9 @@
 
 #include "rewrite_internal.h"
 
+/* literal.c — nilai string literal (unescape + strip quote) untuk key object. */
+const char *literalStringValue(const char *raw);
+
 /* ============================================================
  * rewrite_builder.c — core builder (AST -> IR)
  *
@@ -41,6 +44,7 @@ const char *nodeName(Node *node, int id) {
   AstNode *a = &node->ast[id];
   if (a->type == NODE_IDENTIFIER) return a->identifier.name;
   if (a->type == NODE_LITERAL_ID) return a->string.value;
+  if (a->type == NODE_STRING) return literalStringValue(a->string.value);
   return NULL;
 }
 

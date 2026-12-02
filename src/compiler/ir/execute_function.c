@@ -407,6 +407,9 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
         if (arr.type == VALUE_ARRAY && idx.type == VALUE_NUMBER) {
           int n = (int)idx.as.number;
           if (n >= 0 && n < arr.as.array.length) out = arr.as.array.items[n];
+        } else if (arr.type == VALUE_OBJECT && idx.type == VALUE_STRING && idx.as.string) {
+          /* obj["kunci"] — key quoted/tidak harus identifier. */
+          if (!valueObjectGet(arr, idx.as.string, &out)) out = valueNull();
         } else if (arr.type == VALUE_PTR) {
           /* Handle new T() — baca elemen via registry v2 (memory.c). */
           bool fatal = false;
@@ -425,6 +428,10 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
           bool fatal = false;
           memoryPtrSet(arr, idx, val, frame.error, &fatal);
           if (fatal) machineHalt(&frame);
+          break;
+        }
+        if (arr.type == VALUE_OBJECT && idx.type == VALUE_STRING && idx.as.string) {
+          valueObjectSet(&arr, idx.as.string, val);
           break;
         }
         if (arr.type == VALUE_ARRAY && idx.type == VALUE_NUMBER) {

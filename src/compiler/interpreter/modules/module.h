@@ -20,6 +20,7 @@ struct EventLoop *getEventLoop(void);
 RuntimeValue loadModuleFileError(const char *module_path, bool require_export, Error *error);
 RuntimeValue loadModuleFile(const char *module_path, bool require_export);
 bool hasDotSlash(const char *path);
+bool hasAtPrefix(const char *path);
 
 /* ---- Loader split units ----
  * loader.c dipecah menjadi beberapa unit (rules.md: modular). Contract

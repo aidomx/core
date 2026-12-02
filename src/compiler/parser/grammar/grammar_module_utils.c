@@ -46,6 +46,13 @@ int grammarModuleDetectFrom(Token *t, int from_pos, int limit, int *end) {
     return -1;
   int mod_start = from_pos + 1;
   if (mod_start >= limit) return -1;
+  /* Path boleh diawali `@` (root cwd): `from @lib.util`. Lexer
+   * mengemit AT diikuti LITERAL_ID nama pertama. Prefix `./` dan `../`
+   * juga sah (DOT/SLASH), ditangani loop di bawah. */
+  TokenType firstPath = t->data[mod_start].type;
+  if (firstPath != AT && firstPath != IDENTIFIER && firstPath != LITERAL_ID &&
+      firstPath != DOT && firstPath != SLASH)
+    return -1;
   int mod_end = mod_start;
   int cur = mod_start;
   while (cur < limit) {
@@ -54,7 +61,8 @@ int grammarModuleDetectFrom(Token *t, int from_pos, int limit, int *end) {
       break;
     if (t->data[cur].type == COMMA) break;
     if (t->data[cur].type == IDENTIFIER || t->data[cur].type == LITERAL_ID ||
-        t->data[cur].type == DOT || t->data[cur].type == SLASH) {
+        t->data[cur].type == DOT || t->data[cur].type == SLASH ||
+        t->data[cur].type == AT) {
       mod_end = cur;
       cur++;
     } else {
@@ -81,6 +89,7 @@ char *grammarModuleBuildPath(Token *t, int start, int end) {
   int parts = 0;
   for (int i = start; i <= end; i++) {
     if (t->data[i].type == IDENTIFIER || t->data[i].type == LITERAL_ID) parts++;
+    if (t->data[i].type == AT) total++;
   }
   if (parts > 1) total += (parts - 1);
 
@@ -97,8 +106,13 @@ char *grammarModuleBuildPath(Token *t, int start, int end) {
     } else if (t->data[i].type == SLASH) {
       strcat(buf, "/");
       first = 0;
+    } else if (t->data[i].type == AT) {
+      /* `@` = root cwd; tidak diikuti separator. */
+      strcat(buf, "@");
+      first = 0;
     } else {
-      if (!first && (i == start || t->data[i - 1].type != SLASH)) strcat(buf, ".");
+      if (!first && (i == start || (t->data[i - 1].type != SLASH && t->data[i - 1].type != AT)))
+        strcat(buf, ".");
       strcat(buf, t->data[i].value);
       first = 0;
     }

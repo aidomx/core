@@ -281,17 +281,26 @@ int createEnumDecl(Node *root, int name, int body) {
 }
 
 int createClassDecl(Node *root, int name, int typeId, int body) {
-  return createClassDeclExt(root, name, typeId, body, -1);
+  return createClassDeclFull(root, name, typeId, body, -1, false, false);
 }
 
 /* Varian extends (design/new_class.txt): `main extends Monster {}` —
  * extends otomatis menandai class; parent = nama induk. */
 int createClassDeclExt(Node *root, int name, int typeId, int body, int parent) {
+  return createClassDeclFull(root, name, typeId, body, parent, false, false);
+}
+
+/* Varian lengkap: `pub class Monster: MonsterType {}` — isPub untuk
+ * export surface module, hasKeyword = keyword `class` ditulis. */
+int createClassDeclFull(Node *root, int name, int typeId, int body, int parent,
+                        bool isPub, bool hasKeyword) {
   AstNode n = {.type = NODE_CLASS_DECL};
   n.asClass.name = name;
   n.asClass.type = typeId;
   n.asClass.body = body;
   n.asClass.parent = parent;
+  n.asClass.isPub = isPub;
+  n.asClass.hasKeyword = hasKeyword;
   return createAst(root, n);
 }
 

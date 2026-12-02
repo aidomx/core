@@ -1,5 +1,8 @@
 #include <rupa.h>
 
+/* literal.c — nilai string literal (unescape + strip quote). */
+const char *literalStringValue(const char *raw);
+
 InterpreterResult interpretObject(Node *node, AstNode *ast, RuntimeEnv *env,
                                   Error *error) {
   if (!node || !ast || ast->type != NODE_OBJECT)
@@ -35,6 +38,8 @@ InterpreterResult interpretObject(Node *node, AstNode *ast, RuntimeEnv *env,
         key = kn->identifier.name;
       else if (kn->type == NODE_LITERAL_ID)
         key = kn->string.value;
+      else if (kn->type == NODE_STRING)
+        key = literalStringValue(kn->string.value);
     }
 
     InterpreterResult val;

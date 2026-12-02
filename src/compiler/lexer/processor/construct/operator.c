@@ -38,6 +38,44 @@ static TokenType op_type(const char *op) {
   return UNKNOWN;
 }
 
+/* Operator infix yang boleh melanjutkan ekspresi ke baris berikutnya.
+ * `x = 1 +\n    2` adalah satu statement; postfix (++/--) tidak ikut karena
+ * sudah lengkap tanpa operand. */
+bool tokenTypeContinuesLine(TokenType type) {
+  switch (type) {
+  case ASSIGN:
+  case CONDITIONAL_ASSIGN:
+  case QUESTION_MARK:
+  case PLUS:
+  case MINUS:
+  case STAR:
+  case SLASH:
+  case PERCENT:
+  case PIPE:
+  case AMPERSAND:
+  case CARET:
+  case TILDE:
+  case LOGICAL_AND:
+  case LOGICAL_OR:
+  case EQUAL:
+  case NOT_EQUAL:
+  case LESS_THAN:
+  case LESS_EQUAL:
+  case GREATER_THAN:
+  case GREATER_EQUAL:
+  case ARROW:
+  case FAT_ARROW:
+  case PLUS_ASSIGN:
+  case MINUS_ASSIGN:
+  case STAR_ASSIGN:
+  case SLASH_ASSIGN:
+  case PERCENT_ASSIGN:
+    return true;
+  default:
+    return false;
+  }
+}
+
 int processOperator(State *state, int start, int end, int *next, bool *waiting) {
   const char *s = state->input->content;
   int n = 1;
@@ -63,7 +101,9 @@ int processOperator(State *state, int start, int end, int *next, bool *waiting) 
   while (p < end && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r'))
     p++;
   if (p >= end || s[p] == '\n') {
-    /* These operators require another expression. */
+    /* These operators require another expression. Newline setelah operator
+     * infix = line continuation (construct.c melewati NEWLINE), bukan
+     * akhir statement — hanya EOF yang tetap waiting. */
     if (type == ASSIGN || type == CONDITIONAL_ASSIGN || type == QUESTION_MARK || type == PLUS ||
         type == MINUS || type == STAR || type == SLASH || type == PERCENT || type == PIPE ||
         type == LOGICAL_AND || type == LOGICAL_OR || type == EQUAL || type == NOT_EQUAL ||
@@ -76,7 +116,8 @@ int processOperator(State *state, int start, int end, int *next, bool *waiting) 
                      tk->data[tk->length - 2].type == KEYWORD &&
                      (!strcmp(tk->data[tk->length - 2].value, "export") ||
                       !strcmp(tk->data[tk->length - 2].value, "import"));
-      if (!modStar) {
+      bool continued = p < end && s[p] == '\n' && tokenTypeContinuesLine(type);
+      if (!modStar && !continued) {
         *waiting = true;
         return *next;
       }

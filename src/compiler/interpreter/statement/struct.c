@@ -380,6 +380,10 @@ InterpreterResult interpretClass(Node *node, AstNode *ast, RuntimeEnv *env,
     RuntimeValue instance = classBuildInstance(node, ast, env);
     if (instance.type == VALUE_OBJECT) {
       semSet(env, name, instance);
+      /* `pub class ...` / `pub Name: Type {}`: binding publik — ikut
+       * export surface module (sejajar `pub a() {}`). */
+      if (ast->asClass.isPub)
+        semMarkPub(env, name);
       /* construct() otomatis — memanggil sebelum binding supaya mutasi
        * field via append (valueObjectSet) tetap terlihat di instance.
        * allowInput=false: construct ber-param `input` tidak jalan saat

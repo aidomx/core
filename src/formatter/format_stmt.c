@@ -341,6 +341,8 @@ void fmtEnumDecl(Formatter *f, Node *node, int id) {
  * dipertahankan di output (penanda class). */
 void fmtClassDecl(Formatter *f, Node *node, int id) {
   AstNode *n = &node->ast[id];
+  if (n->asClass.isPub) fmtStr(f, "pub ");
+  if (n->asClass.hasKeyword) fmtStr(f, "class ");
   fmtNode(f, node, n->asClass.name);
   if (n->asClass.type >= 0) {
     fmtStr(f, ": ");

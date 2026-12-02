@@ -44,6 +44,19 @@
  */
 
 #define GO_SPEC_MAX_VPS 8
+#define GO_SPEC_MAX_HOT 32
+#define GO_SPEC_MAX_ALIAS 16
+
+typedef struct GoHot {
+  bool reload;                    /* hot.reload, default true */
+  char *list[GO_SPEC_MAX_HOT];    /* hot.list — path relatif root */
+  int listCount;
+} GoHot;
+
+typedef struct GoAlias {
+  char *name;   /* "@app" */
+  char *target; /* belum di-resolve; lihat goSpecResolveAliases */
+} GoAlias;
 
 typedef struct GoSettings {
   char *vps[GO_SPEC_MAX_VPS]; /* daftar item "- vps:" (design web) */
@@ -75,6 +88,11 @@ typedef struct GoSpec {
   char *domain;
   GoSettings settings;
   bool haveSettings;
+  /* Hot reload (rupa go dev) — hot.reload / hot.list. */
+  GoHot hot;
+  /* alias_paths — map "@nama": path (template {root}). */
+  GoAlias aliases[GO_SPEC_MAX_ALIAS];
+  int aliasCount;
   /* .spec terenkripsi ada tapi gagal dibuka (password salah/kosong):
    * eksekusi harus berhenti — jangan jalan dengan defaults. */
   bool encryptedFailed;
@@ -113,6 +131,17 @@ static char *goSpecTrim(char *s) {
   return s;
 }
 
+/* Trim spasi saja — TIDAK membuang kutip pembungkus. Dipakai untuk
+ * baris utuh / item map: `"@app": "{root}/app"` dimulai dan diakhiri
+ * kutip, tapi bukan satu string quoted. */
+static char *goSpecTrimSpace(char *s) {
+  while (*s && isspace((unsigned char)*s)) s++;
+  char *end = s + strlen(s);
+  while (end > s && isspace((unsigned char)end[-1])) --end;
+  *end = '\0';
+  return s;
+}
+
 static bool goSpecParseBool(const char *s, bool *out) {
   if (!s || !out) return false;
   if (!strcmp(s, "true") || !strcmp(s, "yes")) {
@@ -132,9 +161,52 @@ static void goSettingsAddVps(GoSpec *c, const char *value) {
   c->settings.vps[c->settings.vpsCount++] = gcstrdup(value);
 }
 
+static void goSpecHotAdd(GoSpec *c, const char *path) {
+  if (!c || !path || !*path) return;
+  if (c->hot.listCount >= GO_SPEC_MAX_HOT) return;
+  c->hot.list[c->hot.listCount++] = gcstrdup(path);
+}
+
+static void goSpecAliasAdd(GoSpec *c, const char *name, const char *target) {
+  if (!c || !name || !*name || !target || !*target) return;
+  if (c->aliasCount >= GO_SPEC_MAX_ALIAS) return;
+  c->aliases[c->aliasCount].name = gcstrdup(name);
+  c->aliases[c->aliasCount].target = gcstrdup(target);
+  c->aliasCount++;
+}
+
 static void goSpecApply(GoSpec *c, const char *section, const char *subsection,
                         const char *key, const char *value) {
   if (!c || !key || !value) return;
+
+  /* Key bertitik (`hot.reload`) = section + key. */
+  char sectionBuf[64];
+  if ((!section || !*section) && strchr(key, '.')) {
+    const char *dot = strchr(key, '.');
+    size_t n = (size_t)(dot - key);
+    if (n >= sizeof(sectionBuf)) n = sizeof(sectionBuf) - 1;
+    memcpy(sectionBuf, key, n);
+    sectionBuf[n] = '\0';
+    section = sectionBuf;
+    key = dot + 1;
+  }
+
+  /* hot.reload / hot.list (list inline ditangani goSpecApplyList). */
+  if (section && !strcmp(section, "hot")) {
+    if (!strcmp(key, "reload")) {
+      bool on = true;
+      if (goSpecParseBool(value, &on)) c->hot.reload = on;
+    } else if (!strcmp(key, "list")) {
+      goSpecHotAdd(c, value); /* item tunggal / block list */
+    }
+    return;
+  }
+
+  /* alias_paths: "@app": "{root}/app". */
+  if (section && !strcmp(section, "alias_paths")) {
+    goSpecAliasAdd(c, key, value);
+    return;
+  }
 
   /* Section settings (design web): host/port/protocol + list vps. */
   if (section && !strcmp(section, "settings")) {
@@ -188,6 +260,8 @@ static GoSpec goSpecDefaults(void) {
   c.settings.dbname = gcstrdup("app");
   c.settings.dbuser = gcstrdup("-");
   c.settings.dbpass = gcstrdup("-");
+  /* Tanpa hot.list, runner memakai default serve.rp + entry main.rp. */
+  c.hot.reload = true;
   return c;
 }
 
@@ -218,59 +292,304 @@ static char *goReadAllFile(const char *path) {
   return buf;
 }
 
+/* ---- utilitas parser .spec ---- */
+
+/* Buang komentar `#` di luar tanda kutip (list/map boleh berisi '#'). */
+static void goSpecStripComment(char *s) {
+  bool single = false, dbl = false;
+  for (char *p = s; *p; p++) {
+    if (*p == '\\' && (single || dbl)) {
+      if (p[1]) p++;
+      continue;
+    }
+    if (*p == '"' && !single)
+      dbl = !dbl;
+    else if (*p == '\'' && !dbl)
+      single = !single;
+    else if (*p == '#' && !single && !dbl) {
+      *p = '\0';
+      return;
+    }
+  }
+}
+
+/* Kedalaman bracket []/{} di luar kutip — untuk menggabung nilai
+ * multiline sampai bracket penutupnya. */
+static int goSpecBracketDepth(const char *s) {
+  int depth = 0;
+  bool single = false, dbl = false;
+  for (const char *p = s; *p; p++) {
+    if (*p == '\\' && (single || dbl)) {
+      if (p[1]) p++;
+      continue;
+    }
+    if (*p == '"' && !single)
+      dbl = !dbl;
+    else if (*p == '\'' && !dbl)
+      single = !single;
+    else if (!single && !dbl) {
+      /* Delta bersih: baris penutup `]`/`}` harus mengurangi depth
+       * kumulatif dari baris pembuka sebelumnya. */
+      if (*p == '[' || *p == '{')
+        depth++;
+      else if (*p == ']' || *p == '}')
+        depth--;
+    }
+  }
+  return depth;
+}
+
+/* Titik dua pemisah key: value pertama di luar kutip. */
+static char *goSpecFindColon(char *s) {
+  bool single = false, dbl = false;
+  for (char *p = s; *p; p++) {
+    if (*p == '\\' && (single || dbl)) {
+      if (p[1]) p++;
+      continue;
+    }
+    if (*p == '"' && !single)
+      dbl = !dbl;
+    else if (*p == '\'' && !dbl)
+      single = !single;
+    else if (*p == ':' && !single && !dbl)
+      return p;
+  }
+  return NULL;
+}
+
+static int goSpecIndentOf(const char *line) {
+  int indent = 0;
+  for (const char *q = line; *q && (*q == ' ' || *q == '\t'); q++)
+    indent += (*q == '\t') ? 2 : 1;
+  return indent;
+}
+
+static bool goSpecAppend(char **buf, size_t *cap, size_t *len, const char *s) {
+  size_t n = strlen(s);
+  if (*len + n + 2 > *cap) {
+    size_t next = *cap ? *cap : 1024;
+    while (next < *len + n + 2) next *= 2;
+    char *grown = realloc(*buf, next);
+    if (!grown) return false;
+    *buf = grown;
+    *cap = next;
+  }
+  if (*len && (*buf)[*len - 1] != '\n') (*buf)[(*len)++] = '\n';
+  memcpy(*buf + *len, s, n);
+  *len += n;
+  (*buf)[*len] = '\0';
+  return true;
+}
+
+/* Pecah isi list/map pada koma/newline level terluar. */
+static void goSpecFlushItem(char *cur, size_t *len, char items[][512], int *count, int max) {
+  if (*len == 0) return;
+  cur[*len] = '\0';
+  char *t = goSpecTrimSpace(cur);
+  size_t l = strlen(t);
+  while (l && t[l - 1] == ',') {
+    t[--l] = '\0';
+    t = goSpecTrimSpace(t);
+    l = strlen(t);
+  }
+  if (*t && *count < max) {
+    snprintf(items[*count], 512, "%s", t);
+    (*count)++;
+  }
+  *len = 0;
+}
+
+static int goSpecSplitItems(const char *s, char items[][512], int max) {
+  int count = 0;
+  int depth = 0;
+  bool single = false, dbl = false;
+  char cur[512];
+  size_t len = 0;
+  cur[0] = '\0';
+
+  for (const char *p = s; *p && count < max; p++) {
+    char ch = *p;
+    if (ch == '\\' && (single || dbl)) {
+      if (len + 1 < sizeof(cur)) cur[len++] = ch;
+      if (p[1] && len + 1 < sizeof(cur)) cur[len++] = *++p;
+      continue;
+    }
+    if (ch == '"' && !single) {
+      dbl = !dbl;
+    } else if (ch == '\'' && !dbl) {
+      single = !single;
+    } else if (!single && !dbl) {
+      if (ch == '[' || ch == '{') {
+        if (len == 0 && depth == 0) continue; /* bracket pembuka terluar */
+        depth++;
+      } else if (ch == ']' || ch == '}') {
+        if (depth == 0) continue; /* bracket penutup terluar */
+        depth--;
+        if (depth == 0) {
+          goSpecFlushItem(cur, &len, items, &count, max);
+          continue;
+        }
+      } else if ((ch == ',' || ch == '\n') && depth <= 1) {
+        goSpecFlushItem(cur, &len, items, &count, max);
+        continue;
+      }
+    }
+    if (len + 1 < sizeof(cur)) cur[len++] = ch;
+  }
+  goSpecFlushItem(cur, &len, items, &count, max);
+  return count;
+}
+
+static void goSpecApplyMap(GoSpec *c, const char *section, const char *key,
+                           const char *value) {
+  const char *target = section;
+  if ((!target || !*target) && key &&
+      (!strcmp(key, "settings") || !strcmp(key, "alias_paths")))
+    target = key;
+  if (!target || !*target) return;
+
+  char items[64][512];
+  int n = goSpecSplitItems(value, items, 64);
+  for (int i = 0; i < n; i++) {
+    char *colon = goSpecFindColon(items[i]);
+    if (!colon) continue;
+    *colon = '\0';
+    char *k = goSpecTrim(items[i]);
+    char *v = goSpecTrim(colon + 1);
+    size_t vl = strlen(v);
+    if (vl && v[vl - 1] == ',') v[vl - 1] = '\0';
+    v = goSpecTrim(v);
+    if (*k) goSpecApply(c, target, NULL, k, v);
+  }
+}
+
+static void goSpecApplyList(GoSpec *c, const char *section, const char *key,
+                            const char *value) {
+  char items[64][512];
+  int n = goSpecSplitItems(value, items, 64);
+  for (int i = 0; i < n; i++) {
+    const char *item = goSpecTrim(items[i]);
+    if (section && !strcmp(section, "hot") && !strcmp(key, "list"))
+      goSpecHotAdd(c, item);
+    else if (section && !strcmp(section, "settings") && !strcmp(key, "vps"))
+      goSettingsAddVps(c, item);
+  }
+}
+
+static void goSpecProcessLine(GoSpec *c, char *line, int indent, char *section,
+                              char *subsection, int *subIndent) {
+  char *t = goSpecTrimSpace(line);
+  if (!*t) return;
+  if (t[0] == '-') t = goSpecTrimSpace(t + 1);
+  if (!*t) return;
+
+  /* Sibling list item (indent kembali ke level header subsection)
+   * keluar dari subsection: `- host:` setelah `- vps:` bukan anggota
+   * vps — dia item settings berikutnya. */
+  if (subsection[0] && indent <= *subIndent) subsection[0] = '\0';
+
+  char *colon = goSpecFindColon(t);
+  if (!colon) {
+    /* Item daftar tanpa key — design web: "- settingan vps". */
+    char *item = goSpecTrim(t);
+    if (!strcmp(section, "settings") && !strcmp(subsection, "vps"))
+      goSettingsAddVps(c, item);
+    else if (!strcmp(section, "hot") && !strcmp(subsection, "list"))
+      goSpecHotAdd(c, item);
+    return;
+  }
+  *colon = '\0';
+  char *key = goSpecTrim(t);
+  char *value = goSpecTrim(colon + 1);
+  size_t vl = strlen(value);
+  if (vl && value[vl - 1] == ',') value[vl - 1] = '\0';
+  value = goSpecTrim(value);
+
+  if (!*value) {
+    /* Header section (indent 0) / subsection (indent > 0). */
+    if (indent == 0) {
+      snprintf(section, 64, "%s", key);
+      subsection[0] = '\0';
+    } else if (section[0]) {
+      snprintf(subsection, 64, "%s", key);
+      *subIndent = indent;
+    }
+    return;
+  }
+
+  /* Key bertitik: hot.list / hot.reload. */
+  char localSection[64];
+  const char *sec = section;
+  const char *k = key;
+  char *dot = strchr(key, '.');
+  if (dot) {
+    *dot = '\0';
+    snprintf(localSection, sizeof(localSection), "%s", key);
+    sec = localSection;
+    k = dot + 1;
+  }
+
+  if (value[0] == '[') {
+    goSpecApplyList(c, sec, k, value);
+    return;
+  }
+  if (value[0] == '{') {
+    goSpecApplyMap(c, sec, k, value);
+    return;
+  }
+  goSpecApply(c, sec, subsection[0] ? subsection : NULL, k, value);
+}
+
 /* Parser .spec line-based (plaintext maupun hasil decrypt) — satu
- * implementasi untuk kedua jalur. */
+ * implementasi untuk kedua jalur. Mendukung key bertitik, komentar
+ * `#` di luar kutip, serta nilai list `[ ... ]` / map `{ ... }`
+ * multiline maupun inline. */
 static void goSpecParseText(GoSpec *c, const char *text) {
   char *copy = strdup(text);
   if (!copy) return;
 
-  char *save = NULL;
   char section[64] = {0};
   char subsection[64] = {0};
   int subIndent = 0;
-  for (char *lineTok = strtok_r(copy, "\n", &save); lineTok;
-       lineTok = strtok_r(NULL, "\n", &save)) {
-    char *raw = lineTok;
-    char *comment = strchr(raw, '#');
-    if (comment) *comment = '\0';
-    char *t = goSpecTrim(raw);
-    if (!*t) continue;
-    int indent = 0;
-    for (char *q = lineTok; *q && (*q == ' ' || *q == '\t'); q++)
-      indent += (*q == '\t') ? 2 : 1;
-    if (t[0] == '-') t = goSpecTrim(t + 1);
-    if (!*t) continue;
+  char *logical = NULL;
+  size_t cap = 0, len = 0;
+  int depth = 0;
+  int indent = 0;
 
-    /* Sibling list item (indent kembali ke level header subsection)
-     * keluar dari subsection: `- host:` setelah `- vps:` bukan anggota
-     * vps — dia item settings berikutnya. */
-    if (subsection[0] && indent <= subIndent) subsection[0] = '\0';
+  for (char *p = copy; p; ) {
+    char *nl = strchr(p, '\n');
+    if (nl) *nl = '\0';
+    char *line = p;
+    size_t ll = strlen(line);
+    if (ll && line[ll - 1] == '\r') line[ll - 1] = '\0';
 
-    char *colon = strchr(t, ':');
-    if (!colon) {
-      /* Item daftar tanpa key — design web: "- settingan vps". */
-      if (!strcmp(section, "settings") && !strcmp(subsection, "vps"))
-        goSettingsAddVps(c, t);
-      continue;
+    int lineIndent = goSpecIndentOf(line);
+    goSpecStripComment(line);
+    char *t = goSpecTrimSpace(line);
+
+    if (depth == 0) {
+      indent = lineIndent;
+      len = 0;
+      if (logical) logical[0] = '\0';
     }
-    *colon = '\0';
-    char *key = goSpecTrim(t);
-    char *value = goSpecTrim(colon + 1);
-
-    if (!*value) {
-      /* Header section (indent 0) / subsection (indent > 0). */
-      if (indent == 0) {
-        snprintf(section, sizeof(section), "%s", key);
-        subsection[0] = '\0';
-      } else if (section[0]) {
-        snprintf(subsection, sizeof(subsection), "%s", key);
-        subIndent = indent;
-      }
-      continue;
+    if (*t) {
+      if (!goSpecAppend(&logical, &cap, &len, t)) break;
+      depth += goSpecBracketDepth(t);
+      if (depth < 0) depth = 0;
     }
 
-    goSpecApply(c, section, subsection[0] ? subsection : NULL, key, value);
+    if (depth == 0 && logical && *logical)
+      goSpecProcessLine(c, logical, indent, section, subsection, &subIndent);
+
+    if (!nl) break;
+    p = nl + 1;
   }
+
+  /* Bracket tidak tertutup: tetap proses sebagai baris biasa. */
+  if (depth > 0 && logical && *logical)
+    goSpecProcessLine(c, logical, indent, section, subsection, &subIndent);
+
+  free(logical);
   free(copy);
 }
 
@@ -395,6 +714,59 @@ static void goSpecResolveRoot(GoSpec *c, const char *specDir) {
   bool needSep = specDir[strlen(specDir) - 1] != '/';
   snprintf(joined, need, "%s%s%s", specDir, needSep ? "/" : "", r);
   c->root = joined;
+}
+
+/* Resolve alias_paths: `{root}` → akar project, target relatif → root,
+ * lalu validasi direktori. Alias yang tidak valid dilewati dengan
+ * peringatan sekali (bukan menggagalkan `rupa go`). */
+static void goSpecResolveAliases(GoSpec *c) {
+  moduleAliasReset();
+  if (!c) return;
+
+  for (int i = 0; i < c->aliasCount; i++) {
+    const char *name = c->aliases[i].name;
+    const char *target = c->aliases[i].target;
+    if (!name || name[0] != '@' || !name[1] || strchr(name + 1, '/')) {
+      fprintf(stderr, "rupa go: alias_paths '%s' tidak valid (@nama) — diabaikan\n",
+              name ? name : "-");
+      continue;
+    }
+
+    char path[PATH_MAX * 4];
+    size_t o = 0;
+    bool usedRoot = false;
+    for (const char *p = target; p && *p && o + 1 < sizeof(path);) {
+      if (!strncmp(p, "{root}", 6)) {
+        int n = snprintf(path + o, sizeof(path) - o, "%s", c->root ? c->root : ".");
+        if (n > 0) o += (size_t)n;
+        if (o >= sizeof(path)) o = sizeof(path) - 1;
+        usedRoot = true;
+        p += 6;
+      } else {
+        path[o++] = *p++;
+      }
+    }
+    path[o] = '\0';
+    if (!usedRoot && path[0] != '/') {
+      const char *root = c->root ? c->root : ".";
+      size_t need = strlen(root) + strlen(path) + 2;
+      char *joined = malloc(need);
+      if (joined) {
+        snprintf(joined, need, "%s/%s", root, path);
+        snprintf(path, sizeof(path), "%s", joined);
+        free(joined);
+      }
+    }
+
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+      fprintf(stderr, "rupa go: alias_paths '%s' -> %s (direktori tidak ditemukan) — diabaikan\n",
+              name, path);
+      continue;
+    }
+    if (!moduleAliasAdd(name, path))
+      fprintf(stderr, "rupa go: alias_paths '%s' gagal didaftarkan — diabaikan\n", name);
+  }
 }
 
 /* ==================== entry point: auto-cari main.rp ==================== */
@@ -724,6 +1096,7 @@ int goCompile(const char *paths[], int length) {
   /* `root: .` (design): semua path project berikutnya dihitung dari
    * sini, bukan cwd proses. */
   goSetProjectRoot(spec.root);
+  goSpecResolveAliases(&spec);
   if (!opt.haveTarget) {
     opt.target = spec.target;
     opt.haveTarget = true;
@@ -775,6 +1148,13 @@ int goCompile(const char *paths[], int length) {
       for (int i = 0; i < spec.settings.vpsCount; i++)
         printf("rupa go:   vps[%d]=%s\n", i, spec.settings.vps[i]);
     }
+    printf("rupa go: hot: reload=%d list=%d\n", (int)spec.hot.reload,
+           spec.hot.listCount);
+    for (int i = 0; i < spec.hot.listCount; i++)
+      printf("rupa go:   hot[%d]=%s\n", i, spec.hot.list[i]);
+    printf("rupa go: alias_paths: %d\n", spec.aliasCount);
+    for (int i = 0; i < spec.aliasCount; i++)
+      printf("rupa go:   %s -> %s\n", spec.aliases[i].name, spec.aliases[i].target);
     /* Database — selalu tampil (kredensial disamarkan; keberadaannya
      * penting untuk verifikasi konfigurasi sebelum emisi). */
     printf("rupa go: db: host=%s port=%s name=%s user=%s pass=%s\n",
@@ -818,7 +1198,24 @@ int goCompile(const char *paths[], int length) {
     if (servePath) {
       int port = atoi(spec.settings.port ? spec.settings.port : "8000");
       if (port <= 0 || port > 65535) port = 8000;
-      return serveRun(servePath, opt.path, port, opt.detail || specDebug);
+
+      /* hot.list relatif root project → path absolut untuk watcher. */
+      const char *hotPaths[GO_SPEC_MAX_HOT];
+      char hotBuf[GO_SPEC_MAX_HOT][PATH_MAX * 2];
+      int hotCount = spec.hot.listCount;
+      if (hotCount > GO_SPEC_MAX_HOT) hotCount = GO_SPEC_MAX_HOT;
+      for (int i = 0; i < hotCount; i++) {
+        const char *p = spec.hot.list[i];
+        if (p[0] == '/')
+          snprintf(hotBuf[i], sizeof(hotBuf[i]), "%s", p);
+        else
+          snprintf(hotBuf[i], sizeof(hotBuf[i]), "%s/%s",
+                   spec.root ? spec.root : ".", p);
+        hotPaths[i] = hotBuf[i];
+      }
+
+      return serveRun(servePath, opt.path, port, opt.detail || specDebug,
+                      spec.hot.reload, hotPaths, hotCount);
     }
     status = goRunFile(opt.path, &opt);
     if (status != 0) return status;

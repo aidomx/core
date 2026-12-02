@@ -132,6 +132,24 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
         p++;
         continue;
       }
+      if (expectValue && tokenTypeContinuesLine(last_token_type(state))) {
+        /* Operator infix menunggu operand: `x = 1 +` lanjut di baris
+         * berikutnya, bukan akhir statement. Hanya lanjut bila baris
+         * berikutnya benar-benar diawali value — `}`/`)`/EOF tetap
+         * dianggap input tidak lengkap, bukan ekspresi setengah jadi. */
+        int q = p + 1;
+        while (q < end && (s[q] == ' ' || s[q] == '\t' || s[q] == '\r'))
+          q++;
+        bool valueNext = q < end && s[q] != '\n' &&
+                         (isalnum((unsigned char)s[q]) || s[q] == '_' || s[q] == '"' ||
+                          s[q] == '\'' || s[q] == '(' || s[q] == '[' || s[q] == '{' ||
+                          s[q] == '-' || s[q] == '+' || s[q] == '!' || s[q] == '~' ||
+                          s[q] == '@' || s[q] == '#');
+        if (valueNext) {
+          p++;
+          continue;
+        }
+      }
       if (expectValue) {
         /* Bare `return` diikuti newline: di file mode (non-REPL) tanpa
          * delimiter terbuka, newline mengakhiri statement — return
