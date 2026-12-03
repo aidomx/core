@@ -124,7 +124,7 @@ InterpreterResult interpretMember(Node *node, AstNode *ast, RuntimeEnv *env, Err
       paramCount = 1;
     } else if (!strcmp(key, "indexOf")) {
       fn = stdStringIndexOf;
-      paramCount = 1;
+      paramCount = 2; /* (sub, from?) */
     } else if (!strcmp(key, "slice")) {
       fn = stdStringSlice;
       paramCount = 2;
