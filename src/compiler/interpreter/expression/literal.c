@@ -128,6 +128,13 @@ static char *internLiteral(const char *raw) {
  * di-intern, jadi tidak boleh di-free pemanggil. */
 const char *literalStringValue(const char *raw) { return internLiteral(raw); }
 
+/* RuntimeValue untuk teks literal mentah (masih berkutip + escape).
+ * Dipakai jalur IR/konstanta dan kode C hasil codegen; buffer hasil
+ * di-intern sehingga aman dipakai tanpa salinan tambahan. */
+RuntimeValue valueStringLiteral(const char *raw) {
+  return (RuntimeValue){.type = VALUE_STRING, .as.string = internLiteral(raw)};
+}
+
 InterpreterResult interpretLiteral(Node *node, AstNode *ast) {
   (void)node;
   switch (ast->type) {

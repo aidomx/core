@@ -593,7 +593,7 @@ static void emitValue(CGen *g, RuntimeValue *dummy, const IRValue *v, const char
     case IR_CONST_NUMBER: fprintf(fp, "valueNumber(%lldLL)", (long long)v->data.constant.as.number); break;
     case IR_CONST_DECIMAL: fprintf(fp, "valueDecimal(%.17g)", v->data.constant.as.decimal); break;
     case IR_CONST_BOOLEAN: fprintf(fp, "valueBoolean(%s)", v->data.constant.as.boolean ? "true" : "false"); break;
-    case IR_CONST_STRING: fputs("valueString(", fp); cstr(fp, v->data.constant.as.string); fputc(')', fp); break;
+    case IR_CONST_STRING: fputs("valueStringLiteral(", fp); cstr(fp, v->data.constant.as.string); fputc(')', fp); break;
     case IR_CONST_NULL: default: fputs("valueNull()", fp); break;
     }
     break;

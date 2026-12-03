@@ -19,68 +19,15 @@ RuntimeValue valueBoolean(bool value) {
 RuntimeValue valueString(const char *value) {
   if (!value) return (RuntimeValue){.type = VALUE_STRING, .as.string = NULL};
 
+  /* Salinan MENTAH. Dekode escape + strip kutip hanya untuk literal di
+   * source (internLiteral di literal.c). Data dari luar — isi file,
+   * body HTTP, argv, env, hasil json.stringify — harus apa adanya:
+   * sebelumnya "say \"hi\"" kehilangan backslash-nya, dan teks yang
+   * kebetulan diawali+diakhiri kutip ikut terpotong. */
   size_t length = strlen(value);
-  size_t begin = 0;
-  size_t end = length;
-  if (length >= 2 && ((value[0] == '"' && value[length - 1] == '"') ||
-                      (value[0] == '\'' && value[length - 1] == '\''))) {
-    begin = 1;
-    end = length - 1;
-  }
-
-  char *text = gcmall(end - begin + 1);
+  char *text = gcmall(length + 1);
   if (!text) return (RuntimeValue){.type = VALUE_STRING, .as.string = NULL};
-
-  size_t out = 0;
-  for (size_t i = begin; i < end; i++) {
-    if (value[i] == '\\' && i + 1 < end) {
-      i++;
-      switch (value[i]) {
-      case 'n':
-        text[out++] = '\n';
-        continue;
-      case 't':
-        text[out++] = '\t';
-        continue;
-      case 'r':
-        text[out++] = '\r';
-        continue;
-      case '\\':
-        text[out++] = '\\';
-        continue;
-      case '"':
-        text[out++] = '"';
-        continue;
-      case '\'':
-        text[out++] = '\'';
-        continue;
-      case 'x': {
-        /* \xNN — byte hex, 1–2 digit (design/next_print.txt color:
-         * fondasi ANSI manual seperti "\x1b[31m" sebelum U_RED). */
-        int hv = 0, nd = 0;
-        while (nd < 2 && i + 1 < end && isxdigit((unsigned char)value[i + 1])) {
-          char h = value[++i];
-          int d = (h >= '0' && h <= '9')   ? h - '0'
-                  : (h >= 'a' && h <= 'f') ? h - 'a' + 10
-                                           : h - 'A' + 10;
-          hv = (hv << 4) | d;
-          nd++;
-        }
-        if (nd > 0) {
-          text[out++] = (char)hv;
-          continue;
-        }
-        text[out++] = value[i]; /* tanpa digit hex: 'x' apa adanya */
-        continue;
-      }
-      default:
-        text[out++] = value[i];
-        continue;
-      }
-    }
-    text[out++] = value[i];
-  }
-  text[out] = '\0';
+  memcpy(text, value, length + 1);
   return (RuntimeValue){.type = VALUE_STRING, .as.string = text};
 }
 

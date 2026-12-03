@@ -1,5 +1,8 @@
 #include <rupa.h>
 
+/* literal.c — unescape + strip quote untuk potongan literal. */
+const char *literalStringValue(const char *raw);
+
 /**
  * Interpret a NODE_STRING_INTERP: evaluates each part (string literal or
  * expression) and concatenates them into a single string result.
@@ -11,7 +14,7 @@ InterpreterResult interpretStringInterp(Node *node, AstNode *ast, RuntimeEnv *en
   if (!ast || ast->type != NODE_STRING_INTERP) return resultNormal(valueNull());
 
   int partsLen = ast->stringInterp.length;
-  if (partsLen == 0) return resultNormal(valueString("\"\""));
+  if (partsLen == 0) return resultNormal(valueString(""));
 
   /* Estimate initial capacity */
   size_t cap = 256;
@@ -37,22 +40,14 @@ InterpreterResult interpretStringInterp(Node *node, AstNode *ast, RuntimeEnv *en
     AstNode *part = &node->ast[partId];
 
     if (part->type == NODE_STRING) {
-      /* Literal string part: strip quotes and append */
-      const char *raw = part->string.value;
-      if (raw) {
-        /* Strip surrounding quotes if present */
-        size_t rlen = strlen(raw);
-        const char *start = raw;
-        const char *end = raw + rlen;
-        if (rlen >= 2 && ((raw[0] == '"' && raw[rlen - 1] == '"') ||
-                          (raw[0] == '\'' && raw[rlen - 1] == '\''))) {
-          start = raw + 1;
-          end = raw + rlen - 1;
-        }
-        int slen = (int)(end - start);
+      /* Literal part: unescape via jalur literal (buffer ter-intern,
+       * jadi tanpa alokasi per evaluasi). */
+      const char *cooked = literalStringValue(part->string.value);
+      if (cooked) {
+        int slen = (int)strlen(cooked);
         ENSURE(slen);
-        memcpy(buf + len, start, slen);
-        len += slen;
+        memcpy(buf + len, cooked, (size_t)slen);
+        len += (size_t)slen;
         buf[len] = '\0';
       }
     } else {
@@ -153,19 +148,9 @@ InterpreterResult interpretStringInterp(Node *node, AstNode *ast, RuntimeEnv *en
 
 #undef ENSURE
 
-  /* Return as a quoted string that valueString will strip quotes from */
-  char *quoted = malloc(len + 3);
-  if (!quoted) {
-    free(buf);
-    return resultNormal(valueNull());
-  }
-  quoted[0] = '"';
-  memcpy(quoted + 1, buf, len);
-  quoted[len + 1] = '"';
-  quoted[len + 2] = '\0';
+  /* buf sudah teks final: salin mentah (valueString tidak lagi
+   * meng-unescape / membuang kutip). */
+  RuntimeValue result = valueString(buf);
   free(buf);
-
-  RuntimeValue result = valueString(quoted);
-  free(quoted);
   return resultNormal(result);
 }

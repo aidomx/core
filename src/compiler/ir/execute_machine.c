@@ -67,7 +67,7 @@ RuntimeValue machineGet(IRMachine *m, IRValue *v) {
     case IR_CONST_BOOLEAN:
       return valueBoolean(v->data.constant.as.boolean != 0);
     case IR_CONST_STRING:
-      return valueString(v->data.constant.as.string ? v->data.constant.as.string : "");
+      return valueStringLiteral(v->data.constant.as.string ? v->data.constant.as.string : "");
     case IR_CONST_NULL:
     default:
       return valueNull();
