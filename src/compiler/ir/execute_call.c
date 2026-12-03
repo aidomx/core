@@ -46,7 +46,7 @@ RuntimeValue execCall(IRMachine *m, IRValue *callee, IRValue **args, size_t coun
   if (fnValue.type == VALUE_NATIVE_FUNCTION && fnValue.as.nativeFunc) {
     struct RuntimeNativeFunction *nf = fnValue.as.nativeFunc;
     int argc = (int)count + (nf->hasReceiver ? 1 : 0);
-    RuntimeValue *argv = calloc(argc > 0 ? (size_t)argc : 1, sizeof(RuntimeValue));
+    RuntimeValue *argv = gccalloc((size_t)(argc > 0 ? argc : 1), sizeof(RuntimeValue));
     if (!argv) return valueNull();
     int offset = 0;
     if (nf->hasReceiver) {
@@ -56,7 +56,7 @@ RuntimeValue execCall(IRMachine *m, IRValue *callee, IRValue **args, size_t coun
     for (size_t i = 0; i < count; i++)
       argv[i + offset] = machineGet(m, args[i]);
     InterpreterResult result = nf->func(argc, argv, m->env, m->error);
-    free(argv);
+    gcfree(argv);
     /* FLOW_ERROR dari native (TypeError, MemoryError, ...) = fatal:
      * hentikan seluruh eksekusi via halt flag. */
     if (result.flow == FLOW_ERROR) machineHalt(m);
@@ -128,13 +128,13 @@ RuntimeValue execCall(IRMachine *m, IRValue *callee, IRValue **args, size_t coun
     if (fn) {
       RuntimeValue *argv = NULL;
       if (count > 0) {
-        argv = calloc(count, sizeof(RuntimeValue));
+        argv = gccalloc((size_t)count, sizeof(RuntimeValue));
         if (!argv) return valueNull();
         for (size_t i = 0; i < count; i++)
           argv[i] = machineGet(m, args[i]);
       }
       RuntimeValue out = execFunction(m, fn, argv, (int)count);
-      free(argv);
+      gcfree(argv);
       return out;
     }
   }
@@ -145,14 +145,14 @@ RuntimeValue execCall(IRMachine *m, IRValue *callee, IRValue **args, size_t coun
   if (name && !strcmp(name, "print")) {
     RuntimeValue *argv = NULL;
     if (count > 0) {
-      argv = malloc(sizeof(RuntimeValue) * count);
+      argv = gccalloc((size_t)count, sizeof(RuntimeValue));
       if (!argv) return valueNull();
       for (size_t i = 0; i < count; i++)
         argv[i] = machineGet(m, args[i]);
     }
     bool streamed = false;
     printRenderArgs(argv, (int)count, m->env, m->error, stdout, false, &streamed);
-    free(argv);
+    gcfree(argv);
     return valueNull();
   }
 

@@ -201,7 +201,7 @@ InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
     int argc = a->print.length;
     RuntimeValue *args = NULL;
     if (argc > 0) {
-      args = malloc(sizeof(RuntimeValue) * (size_t)argc);
+      args = gccalloc((size_t)argc, sizeof(RuntimeValue));
       if (!args) return resultFlow(FLOW_ERROR, valueNull());
     }
     for (int i = 0; i < argc; i++) {
@@ -209,14 +209,14 @@ InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
       args[i] = result.value;
       last = result.value;
       if (result.flow != FLOW_NORMAL) {
-        free(args);
+        gcfree(args);
         return result;
       }
     }
 
     bool streamed = false;
     printRenderArgs(args, argc, e, x, stdout, e->isRepl, &streamed);
-    free(args);
+    gcfree(args);
 
     if (e->isRepl) {
       putchar('\n');

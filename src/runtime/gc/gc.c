@@ -1,4 +1,5 @@
 #include <rupa.h>
+#include <setjmp.h>
 
 /* gc.c — registry & alokasi inti GC.
  * Registry v4: parallel arrays {items, sizes, elems, types, vheads} plus
@@ -132,7 +133,231 @@ static void tabRebuild(int new_cap) {
     if (gc->items[i]) tabInsert(gc->items[i], i);
 }
 
-/* ===== Forward ===== */
+/* ===== Collector konservatif (mark-sweep) =====
+ * Semua alokasi runtime terdaftar di registry. Tanpa reclaimer, nilai
+ * sementara (string hasil slice/concat, env per call, wrapper method)
+ * menumpuk sampai proses exit. Collector ini menyapu blok yang tidak
+ * terjangkau dari:
+ *   - stack thread utama (konservatif: setiap word yang menunjuk ke
+ *     dalam blok dianggap referensi),
+ *   - register callee-saved (lewat setjmp),
+ *   - segmen data (global/static di binary, Linux),
+ *   - isi blok yang sudah ditandai (propagasi).
+ * Konservatif = boleh menahan sampah (false positive), tidak boleh
+ * membebaskan yang masih dipakai. Karena itu:
+ *   - hanya jalan di thread pembuat GC (worker thread → suspend),
+ *   - pointer interior (view) dikenali lewat rentang blok.
+ * Blok yang tidak ditandai dibebaskan lewat gcfree (menjaga rantai view
+ * dan hash index tetap konsisten). */
+
+typedef struct {
+  char *start;
+  size_t size;
+  int idx;
+} GcBlockRef;
+
+static GcBlockRef *c_blocks = NULL;
+static size_t c_blocks_cap = 0;
+static int *c_work = NULL;
+static size_t c_work_cap = 0;
+static size_t c_work_len = 0;
+static unsigned char *c_mark = NULL;
+static size_t c_mark_cap = 0;
+
+static char *c_stack_top = NULL;      /* alamat lokal saat gcinit */
+static pthread_t c_owner;
+static int c_enabled = 0;             /* 1 = collector aktif */
+static int c_suspend = 0;             /* >0 = jangan collect (thread lain) */
+static long c_next_count = 20000;     /* ambang jumlah blok hidup */
+static int c_running = 0;
+static size_t c_live_blocks = 0;
+
+static int c_block_cmp(const void *a, const void *b) {
+  const GcBlockRef *x = (const GcBlockRef *)a;
+  const GcBlockRef *y = (const GcBlockRef *)b;
+  if (x->start < y->start) return -1;
+  if (x->start > y->start) return 1;
+  return 0;
+}
+
+/* Blok yang memuat `p` (termasuk pointer interior), -1 bila tidak ada. */
+static int c_find_block(const void *p) {
+  if (!c_blocks || c_live_blocks == 0) return -1;
+  size_t lo = 0, hi = c_live_blocks;
+  size_t best = (size_t)-1;
+  while (lo < hi) {
+    size_t mid = (lo + hi) / 2;
+    if (c_blocks[mid].start <= (const char *)p) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (best == (size_t)-1) return -1;
+  if ((const char *)p < c_blocks[best].start + c_blocks[best].size) return best;
+  return -1;
+}
+
+static void c_work_push(int idx) {
+  if (idx < 0) return;
+  if (c_mark[idx]) return;
+  c_mark[idx] = 1;
+  if (c_work_len == c_work_cap) {
+    size_t cap = c_work_cap ? c_work_cap * 2 : 1024;
+    int *nw = realloc(c_work, cap * sizeof(int));
+    if (!nw) return;
+    c_work = nw;
+    c_work_cap = cap;
+  }
+  c_work[c_work_len++] = idx;
+}
+
+static void c_scan_region(const char *lo, const char *hi) {
+  if (!lo || !hi) return;
+  if (hi < lo) {
+    const char *t = lo;
+    lo = hi;
+    hi = t;
+  }
+  uintptr_t p = (uintptr_t)lo;
+  p = (p + sizeof(void *) - 1) & (uintptr_t)~((uintptr_t)sizeof(void *) - 1);
+  for (; p + sizeof(void *) <= (uintptr_t)hi; p += sizeof(void *)) {
+    void *v = *(void **)p;
+    if (!v) continue;
+    int k = c_find_block(v);
+    if (k >= 0) c_work_push(c_blocks[k].idx);
+  }
+}
+
+/* Sapu blok tak terjangkau. Dipanggil dari jalur alokasi (sebelum
+ * malloc) sehingga tidak ada blok setengah jadi yang terlihat. */
+void gccollect(void) {
+  if (!gc || !c_enabled || c_suspend > 0 || c_running) return;
+  if (!pthread_equal(pthread_self(), c_owner)) return;
+  c_running = 1;
+
+  pthread_mutex_lock(&gc->lock);
+
+  size_t n = (size_t)gc->count;
+  if (n < 64) {
+    pthread_mutex_unlock(&gc->lock);
+    c_running = 0;
+    return;
+  }
+
+  if (c_blocks_cap < n) {
+    GcBlockRef *nb = realloc(c_blocks, n * sizeof(GcBlockRef));
+    if (!nb) {
+      pthread_mutex_unlock(&gc->lock);
+      c_running = 0;
+      return;
+    }
+    c_blocks = nb;
+    c_blocks_cap = n;
+  }
+  if (c_mark_cap < n) {
+    unsigned char *nm = calloc(n, 1);
+    if (!nm) {
+      pthread_mutex_unlock(&gc->lock);
+      c_running = 0;
+      return;
+    }
+    free(c_mark);
+    c_mark = nm;
+    c_mark_cap = n;
+  } else {
+    memset(c_mark, 0, n);
+  }
+
+  int live = 0;
+  for (int i = 0; i < gc->count; i++) {
+    if (!gc->items[i]) continue;
+    c_blocks[live].start = (char *)gc->items[i];
+    c_blocks[live].size = gc->sizes[i];
+    c_blocks[live].idx = i;
+    live++;
+  }
+  c_work_len = 0;
+  if (live == 0) {
+    pthread_mutex_unlock(&gc->lock);
+    c_running = 0;
+    return;
+  }
+  c_live_blocks = (size_t)live;
+  qsort(c_blocks, (size_t)live, sizeof(GcBlockRef), c_block_cmp);
+
+  /* Root: register callee-saved. */
+  jmp_buf regs;
+  memset(&regs, 0, sizeof(regs));
+  setjmp(regs);
+  c_scan_region((char *)&regs, (char *)&regs + sizeof(regs));
+
+  /* Root: stack thread utama dari frame sekarang sampai dasar. */
+  char here = 0;
+  if (c_stack_top) c_scan_region(&here, c_stack_top);
+
+#if defined(__linux__)
+  /* Root: data/bss binary (global, cache modul, dsb). */
+  extern char __data_start[];
+  extern char _end[];
+  c_scan_region(__data_start, _end);
+#endif
+
+  /* Propagasi: telusuri isi blok yang ditandai. */
+  while (c_work_len > 0) {
+    int idx = c_work[--c_work_len];
+    char *start = (char *)gc->items[idx];
+    if (!start) continue;
+    c_scan_region(start, start + gc->sizes[idx]);
+  }
+
+  /* Kumpulkan pointer blok mati dulu: gcfree mengubah urutan registry. */
+  size_t dead_cap = n;
+  void **dead = malloc(dead_cap * sizeof(void *));
+  if (!dead) {
+    pthread_mutex_unlock(&gc->lock);
+    c_running = 0;
+    return;
+  }
+  size_t dead_len = 0;
+  for (size_t i = 0; i < (size_t)live; i++) {
+    if (!c_mark[c_blocks[i].idx]) dead[dead_len++] = c_blocks[i].start;
+  }
+
+  long new_count = (long)live - (long)dead_len;
+  /* Ambang = 3x blok hidup + 16k: cukup headroom supaya collector
+   * tidak jalan terus di loop alokasi berat, tapi RSS tetap terbatas. */
+  c_next_count = new_count * 3 + 16384;
+
+  for (size_t i = 0; i < dead_len; i++) gcfree(dead[i]);
+
+  free(dead);
+  pthread_mutex_unlock(&gc->lock);
+  c_running = 0;
+}
+
+void gcsetcollect(int on) {
+  c_enabled = on ? 1 : 0;
+}
+
+void gcsuspend(int delta) {
+  if (delta > 0) {
+    __sync_add_and_fetch(&c_suspend, delta);
+  } else if (delta < 0) {
+    __sync_sub_and_fetch(&c_suspend, -delta);
+  }
+}
+
+/* Pemicu dari jalur alokasi: hanya saat blok hidup melewati ambang. */
+static void gcMaybeCollect(void) {
+  if (!c_enabled || c_suspend > 0 || !gc) return;
+  if (gc->count < 64) return;
+  if ((long)gc->count < c_next_count) return;
+  gccollect();
+}
+
+/* ==== Forward ==== */
 static void gcregmeta(void *ptr, size_t size, size_t elems);
 
 /* ===== Lifecycle ===== */
@@ -180,6 +405,15 @@ void gcinit(int capacity) {
   pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
   pthread_mutex_init(&gc->lock, &attr);
   pthread_mutexattr_destroy(&attr);
+
+  /* Collector konservatif: simpan dasar stack + pemilik. Matikan lewat
+   * RUPA_GC=0 bila perlu debugging alokasi mentah. */
+  char base = 0;
+  c_stack_top = &base;
+  c_owner = pthread_self();
+  c_enabled = 1;
+  const char *off = getenv("RUPA_GC");
+  if (off && off[0] == '0') c_enabled = 0;
 }
 
 /* Tumbuhkan semua array paralel + rehash. Return false bila realloc
@@ -258,6 +492,7 @@ void gcreg(void *ptr) {
 }
 
 void *gcmall(size_t size) {
+  gcMaybeCollect();
   void *ptr = malloc(size);
   if (!ptr) return NULL;
   if (!gc) return ptr;
@@ -268,6 +503,7 @@ void *gcmall(size_t size) {
 void *gccalloc(size_t num, size_t size) {
   /* calloc: zeroing sekaligus overflow-check (glibc) — menggantikan
    * pola lama gcmall+memset yang butuh gcfind linear tambahan. */
+  gcMaybeCollect();
   void *ptr = calloc(num ? num : 1, size ? size : 1);
   if (!ptr) return NULL;
   if (!gc) return ptr;

@@ -209,7 +209,7 @@ static InterpreterResult arrayBuiltinCall(Node *node, AstNode *ast, RuntimeEnv *
 
     /* Receiver jadi argumen pertama; argumen pemanggil menyusul. */
     int argc = ast->call.length + 1;
-    RuntimeValue *argv = calloc((size_t)argc, sizeof(RuntimeValue));
+    RuntimeValue *argv = gccalloc((size_t)argc, sizeof(RuntimeValue));
     if (!argv) {
       if (error)
         addError(error, (ErrorInfo){.code = "InternalError",
@@ -223,13 +223,13 @@ static InterpreterResult arrayBuiltinCall(Node *node, AstNode *ast, RuntimeEnv *
     for (int i = 0; i < ast->call.length; i++) {
       InterpreterResult arg = interpretNode(node, ast->call.args[i], env, error);
       if (arg.flow != FLOW_NORMAL) {
-        free(argv);
+        gcfree(argv);
         return arg;
       }
       argv[i + 1] = arg.value;
     }
     InterpreterResult result = interpretCallValue(fn, argv, argc, env, error);
-    free(argv);
+    gcfree(argv);
     return result;
   }
 
@@ -361,7 +361,7 @@ InterpreterResult interpretCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
     struct RuntimeNativeFunction *nf = callee.value.as.nativeFunc;
     int explicitArgc = ast->call.length;
     int argc = explicitArgc + (nf->hasReceiver ? 1 : 0);
-    RuntimeValue *argv = calloc(argc, sizeof(RuntimeValue));
+    RuntimeValue *argv = gccalloc((size_t)argc, sizeof(RuntimeValue));
     if (!argv && argc > 0) {
       if (error)
         addError(error, (ErrorInfo){.code = "InternalError",
@@ -379,7 +379,7 @@ InterpreterResult interpretCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
     for (int i = 0; i < explicitArgc; i++) {
       InterpreterResult arg = interpretNode(node, ast->call.args[i], env, error);
       if (arg.flow != FLOW_NORMAL) {
-        free(argv);
+        gcfree(argv);
         return arg;
       }
       argv[i + offset] = arg.value;
@@ -391,7 +391,7 @@ InterpreterResult interpretCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
      * terlihat (o.x = 5 sudah begitu via interpretMemberAssign). */
     if (nf->hasReceiver && nf->bindingName && nf->bindingEnv && argv[0].type == VALUE_OBJECT)
       semSet((RuntimeEnv *)nf->bindingEnv, nf->bindingName, argv[0]);
-    free(argv);
+    gcfree(argv);
     return result;
   }
 
