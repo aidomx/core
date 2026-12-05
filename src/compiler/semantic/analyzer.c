@@ -137,7 +137,7 @@ static bool isScalarType(const char *type) {
          !strcmp(type, "array") || !strcmp(type, "object") ||
          !strcmp(type, "null") || !strcmp(type, "function") ||
          !strcmp(type, "ptr") || !strcmp(type, "void") ||
-         !strcmp(type, "unknown");
+         !strcmp(type, "FILE") || !strcmp(type, "unknown");
 }
 
 /* Tipe selain scalar bawaan harus struct terdaftar — kalau tidak,
@@ -174,6 +174,17 @@ static bool matchesScalar(const char *type, RuntimeValue value) {
   if (!strcmp(type, "function"))
     return value.type == VALUE_FUNCTION || value.type == VALUE_NATIVE_FUNCTION;
   if (!strcmp(type, "ptr")) return value.type == VALUE_PTR || value.type == VALUE_NULL;
+  /* FILE — handle fs.open(): object bertag "__file" (pointer FILE*). */
+  if (!strcmp(type, "FILE")) {
+    /* FILE hanya menerima handle dari fs.open(): object bertag "__file"
+     * berisi pointer FILE* (number bukan 0). Reassignment ke nilai lain
+     * (string path, isi file, angka, null) ditolak — kontrak permanen
+     * seperti tipe lain. */
+    if (value.type != VALUE_OBJECT) return false;
+    RuntimeValue handle;
+    return valueObjectGet(value, "__file", &handle) &&
+           handle.type == VALUE_NUMBER && handle.as.number != 0;
+  }
   /* unknown: tipe data tidak diketahui — menerima value apa pun
    * (termasuk null). Kontrak lemah, dipakai untuk args variadik. */
   if (!strcmp(type, "unknown")) return true;

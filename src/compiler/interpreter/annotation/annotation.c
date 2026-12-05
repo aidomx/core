@@ -36,6 +36,14 @@ static bool matchesScalar(const char *type, RuntimeValue value) {
   if (!strcmp(type, "null")) return value.type == VALUE_NULL;
   if (!strcmp(type, "function"))
     return value.type == VALUE_FUNCTION || value.type == VALUE_NATIVE_FUNCTION;
+  /* FILE — handle dari fs.open(), object bertag "__file". */
+  if (!strcmp(type, "FILE")) {
+    /* Sama ketatnya dengan analyzer.c: hanya handle fs.open(). */
+    if (value.type != VALUE_OBJECT) return false;
+    RuntimeValue handle;
+    return valueObjectGet(value, "__file", &handle) &&
+           handle.type == VALUE_NUMBER && handle.as.number != 0;
+  }
   return true;
 }
 
@@ -43,7 +51,16 @@ static bool matchesNode(Node *node, int typeId, RuntimeValue value, Error *error
   if (!node || typeId < 0 || typeId >= node->length) return true;
 
   AstNode *type = &node->ast[typeId];
-  if (type->type != NODE_ARRAY_TYPE) return matchesScalar(annotationName(node, typeId), value);
+  if (type->type != NODE_ARRAY_TYPE) {
+    /* Scalar mismatch WAJIB mencatat error: sebelumnya hanya
+     * mengembalikan false tanpa pesan, sehingga di jalur interpreter
+     * (stdin `rupa -`, REPL, `-e`) deklarasi bertipe salah ditolak
+     * diam-diam — nilai tidak tersimpan, exit 0, tanpa stderr. */
+    const char *name = annotationName(node, typeId);
+    if (matchesScalar(name, value)) return true;
+    if (error) addRuntimeError(error, ERR_TYPE_MISMATCH, name, valueTypeName(value.type));
+    return false;
+  }
 
   if (value.type != VALUE_ARRAY) {
     if (error) addRuntimeError(error, ERR_TYPE_MISMATCH, "array", valueTypeName(value.type));
@@ -97,9 +114,13 @@ static bool matchesTypeName(const char *type, RuntimeValue value, Error *error) 
 }
 
 bool validateTypeName(const char *type, RuntimeValue value, Error *error) {
+  int before = error ? error->size : 0;
   if (matchesTypeName(type, value, error)) return true;
-  /* Struct/array check sudah menulis error detail — jangan duplikasi. */
-  if (error && error->size == 0 && (!type || !strstr(type, "[]")))
+  /* Struct/array check menulis error detail sendiri — deteksi lewat
+   * pertumbuhan size, bukan `error->size == 0`: dedupe lama menelan
+   * SEMUA mismatch berikutnya begitu ada satu error sebelumnya, jadi
+   * `ws: FILE = ...; ws = 1` hanya melaporkan deklarasi. */
+  if (error && error->size == before)
     addRuntimeError(error, ERR_TYPE_MISMATCH, type, valueTypeName(value.type));
   return false;
 }

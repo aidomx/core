@@ -57,6 +57,11 @@ InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
     }
     InterpreterResult r = interpretNode(n, a->assign.value, e, x);
     if (r.flow != FLOW_NORMAL) return r;
+    /* Kontrak type dicatat SEBELUM validasi nilai: deklarasi bertipe
+     * yang gagal tetap mengikat nama + type, sehingga assignment
+     * berikutnya (`ws = 1` setelah `ws: FILE = ...` gagal) divalidasi
+     * dan ditolak, bukan jadi deklarasi implisit baru tanpa type. */
+    if (k && a->assign.type >= 0) semDeclare(e, k, typeOf(n, a->assign.type));
     if (a->assign.type >= 0) {
       analyzerSetErrorLocation(n, a->assign.type);
       /* Handle VALUE_PTR: view type check via registry v3 — scalar
@@ -175,6 +180,9 @@ InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
 
     InterpreterResult r = interpretNode(n, a->annotation.value, e, x);
     if (r.flow != FLOW_NORMAL) return r;
+    /* Sama seperti NODE_ASSIGN: type mengikat walau nilai awalnya
+     * ditolak, supaya reassignment berikutnya tetap divalidasi. */
+    if (k) semDeclare(e, k, type);
     analyzerSetErrorLocation(n, a->annotation.type);
     /* Handle VALUE_PTR: view type check registry v3 — tipe handle
      * tercatat saat alokasi (new T), lookup langsung. Handle
