@@ -137,7 +137,26 @@ int grammarModuleDetectFlatImport(Token *t, int a, int b, int *fromPos) {
     TokenType n1 = t->data[a + 1].type;
     bool as_alias = (n1 == KEYWORD || n1 == IDENTIFIER || n1 == LITERAL_ID) &&
                     !strcmp(t->data[a + 1].value, "as");
-    if (n1 != DOT && !as_alias) return -1;
+    if (n1 == COMMA) {
+      /* `import a, b as c from X` — alias di tengah daftar. Parser
+       * old-style berhenti di `as` (tidak mendukung alias per-entry),
+       * jadi bentuk ini hanya bisa ditangani flat parser. Tanpa alias
+       * tetap jalur lama supaya `import a, b from X` tidak berubah. */
+      bool has_alias = false;
+      for (int i = a; i < b; i++) {
+        TokenType q = t->data[i].type;
+        if (q != KEYWORD && q != IDENTIFIER && q != LITERAL_ID) continue;
+        if (!t->data[i].value) continue;
+        if (!strcmp(t->data[i].value, "from")) break;
+        if (!strcmp(t->data[i].value, "as")) {
+          has_alias = true;
+          break;
+        }
+      }
+      if (!has_alias) return -1;
+    } else if (n1 != DOT && !as_alias) {
+      return -1;
+    }
   }
 
   int cur = a + 1; /* token pertama (IDENT atau leading `*`) sudah divalidasi */
