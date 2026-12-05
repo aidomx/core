@@ -212,6 +212,18 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
             }
             /* member ditemukan */
           } else {
+            /* Handle file: f.read / f.readLine / f.seek / f.write /
+             * f.close — method fsbase terikat receiver. */
+            if (fsIsFileHandle(obj) && key) {
+              NativeFn mf = fsFileMethodFn(key);
+              if (mf) {
+                out = valueNativeFunction(key, mf, 2);
+                out.as.nativeFunc->hasReceiver = true;
+                out.as.nativeFunc->receiver = gcmall(sizeof(RuntimeValue));
+                if (out.as.nativeFunc->receiver)
+                  *out.as.nativeFunc->receiver = obj;
+              }
+            }
             /* Enum object (marker "__enum" = nama enum, dari
              * interpretEnum): member tak dikenal = error eksplisit,
              * bukan null senyap (biasanya typo casing). Object biasa

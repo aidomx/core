@@ -176,6 +176,8 @@ InterpreterResult interpretMember(Node *node, AstNode *ast, RuntimeEnv *env, Err
      * (design/object.txt) menambah has/get/set/delete/update/json/text
      * via objectMemberFn — pola yang sama: method ter-bind receiver. */
     NativeFn objFn = objectIsInstance(obj.value) ? objectMemberFn(key) : NULL;
+    /* Handle file: f.read / f.read() — method terikat receiver. */
+    if (!objFn && fsIsFileHandle(obj.value)) objFn = fsFileMethodFn(key);
     if (objFn) {
       RuntimeValue method = valueNativeFunction(key, objFn, 1);
       method.as.nativeFunc->hasReceiver = true;
