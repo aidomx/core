@@ -197,10 +197,10 @@ int loaderParse(int length, const char *argv[], Loader *ld) {
       return 0;
     }
 
-    /* `-` = baca program dari stdin (heredoc/pipe)*/
+    /* `-` = baca program dari stdin (heredoc/pipe). Token setelahnya
+     * menjadi argumen program (RUPA_ARGS) — dulu langsung diabaikan. */
     if (strcmp(a, "-") == 0) {
-      ld->cmd = CMD_EXEC;
-      ld->token = a;
+      loaderSetSlice(ld, CMD_EXEC, a, argv, length, i + 1);
       ld->exec_stdin = true;
       return 0;
     }
@@ -211,10 +211,8 @@ int loaderParse(int length, const char *argv[], Loader *ld) {
       /* `-e --` = baca program dari stdin (heredoc/pipe); `-e <code>`
        * tetap inline. Tanpa `--`, argumen berikutnya adalah kode. */
       if (i + 1 < length && strcmp(argv[i + 1], "--") == 0) {
-        if (i + 2 < length) {
-          fprintf(stderr, "rupa: -e -- reads code from stdin and takes no arguments\n");
-          return 1;
-        }
+        /* Sisa token = argumen program, bukan error. */
+        loaderSetSlice(ld, CMD_EXEC, a, argv, length, i + 2);
         ld->exec_stdin = true;
       } else {
         ld->exec_code = (i + 1 < length) ? argv[i + 1] : NULL;
@@ -425,6 +423,7 @@ static int loaderRun(const Loader *ld) {
 
     case CMD_EXEC:
       if (ld->exec_stdin) {
+        runnerSetProgramArgs(ld->args, ld->argc);
         return executeStdin();
       }
       if (!ld->exec_code) {

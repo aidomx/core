@@ -27,6 +27,13 @@ void runnerSetProgramArgs(const char *const *args, int count) {
   for (int i = 0; i < n; i++) g_program_args[i] = args[i];
 }
 
+int runnerProgramArgCount(void) { return g_program_argc; }
+
+const char *runnerProgramArg(int index) {
+  if (index < 0 || index >= g_program_argc) return NULL;
+  return g_program_args[index];
+}
+
 void runnerBindArgs(RuntimeEnv *env) {
   if (!env) return;
   semSet(env, "RUPA_ARGC", valueNumber(g_program_argc));
@@ -36,6 +43,20 @@ void runnerBindArgs(RuntimeEnv *env) {
   for (int i = 0; i < g_program_argc; i++)
     items[i] = valueString(gcstrdup(g_program_args[i]));
   semSet(env, "RUPA_ARGS", valueArray(items, g_program_argc));
+}
+
+/* "-3", "-3.5", "-.5" adalah argumen program, bukan opsi CLI. */
+static bool runnerLooksNumericArg(const char *token) {
+  if (!token || token[0] != '-' || !token[1]) return false;
+  const char *p = token + 1;
+  if (*p == '.') p++;
+  if (!isdigit((unsigned char)*p)) return false;
+  while (isdigit((unsigned char)*p)) p++;
+  if (*p == '.') {
+    p++;
+    while (isdigit((unsigned char)*p)) p++;
+  }
+  return *p == '\0';
 }
 
 typedef struct {
@@ -340,20 +361,28 @@ int run(const char *paths[], int length) {
   const char *progArgs[length > 0 ? length : 1];
   int progArgc = 0;
 
+  bool optionsDone = false;
   for (int i = 2; i < length; i++) {
-    if (strcmp(paths[i], "-o") == 0) {
+    if (!optionsDone && strcmp(paths[i], "--") == 0) {
+      /* Semua token setelah `--` adalah argumen program, termasuk yang
+       * berawalan '-' (mis. "-3" atau "--flag" milik program). */
+      optionsDone = true;
+      continue;
+    }
+    if (!optionsDone && strcmp(paths[i], "-o") == 0) {
       if (i + 1 >= length || !paths[i + 1] || !*paths[i + 1]) {
         fprintf(stderr, "rupa: -o requires an output file\n");
         return 1;
       }
       output = paths[i + 1];
       i++;
-    } else if (paths[i][0] == '-') {
+      continue;
+    }
+    if (!optionsDone && paths[i][0] == '-' && !runnerLooksNumericArg(paths[i])) {
       fprintf(stderr, "rupa: unknown option '%s' (lihat: rupa help)\n", paths[i]);
       return 1;
-    } else {
-      progArgs[progArgc++] = paths[i];
     }
+    progArgs[progArgc++] = paths[i];
   }
 
   bool compile = output != NULL;

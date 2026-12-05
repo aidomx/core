@@ -48,6 +48,8 @@ void interpreter(Node *node, Error *error) {
 
   stdlibInit(env);
   builtinsInit(env);
+  runnerBindArgs(env); /* RUPA_ARGC / RUPA_ARGS juga di jalur interpreter
+                        * (stdin `rupa -`, REPL) — dulu hanya jalur IR. */
   g_event_loop = eventLoopCreate();
 
   int root = 0;
