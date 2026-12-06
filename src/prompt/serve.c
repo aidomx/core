@@ -93,7 +93,7 @@ static long serveMtimeNsec(const struct stat *st) {
 }
 
 /* Hot watch berbasis hash snapshot: direktori dipindai rekursif untuk
- * file .rp, file eksplisit dihitung langsung. Perubahan/hilang/rename
+ * file .rp/.rpx, file eksplisit dihitung langsung. Perubahan/hilang/rename
  * file mengubah hash, jadi tidak perlu melacak tiap path satu per satu. */
 typedef struct ServeHotWatch {
   uint64_t hash;
@@ -118,8 +118,9 @@ static uint64_t serveHashNumber(uint64_t h, long long n) {
 }
 
 static bool serveEndsWithRp(const char *name) {
-  size_t n = strlen(name);
-  return n >= 3 && strcmp(name + n - 3, ".rp") == 0;
+  const char *dot = strrchr(name, '.');
+  if (!dot) return false;
+  return !strcmp(dot, ".rp") || !strcmp(dot, ".rpx");
 }
 
 static void serveHashFile(uint64_t *h, int *files, const char *path,
