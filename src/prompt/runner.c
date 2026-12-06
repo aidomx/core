@@ -45,6 +45,33 @@ void runnerBindArgs(RuntimeEnv *env) {
   semSet(env, "RUPA_ARGS", valueArray(items, g_program_argc));
 }
 
+/* Apakah program punya `class main`? Class main adalah entry point (sama
+ * seperti function main), tetapi jalur IR hanya mengenal function main.
+ * Runner memakai jalur AST interpreter untuk kasus ini agar construct()
+ * class main tetap dijalankan. */
+static bool runnerHasClassMain(Node *node) {
+  if (!node) return false;
+  int root = -1;
+  for (int i = 0; i < node->length; i++)
+    if (node->ast[i].type == NODE_PROGRAM) {
+      root = i;
+      break;
+    }
+  if (root < 0) return false;
+  for (AstDeclaration *d = node->ast[root].program.declarations; d; d = d->next) {
+    AstNode *a = &node->ast[d->nodeId];
+    if (a->type != NODE_CLASS_DECL) continue;
+    int nameId = a->asClass.name;
+    if (nameId < 0 || nameId >= node->length) continue;
+    AstNode *n = &node->ast[nameId];
+    const char *name = n->type == NODE_IDENTIFIER     ? n->identifier.name
+                       : n->type == NODE_LITERAL_ID ? n->string.value
+                                                    : NULL;
+    if (name && !strcmp(name, "main")) return true;
+  }
+  return false;
+}
+
 /* "-3", "-3.5", "-.5" adalah argumen program, bukan opsi CLI. */
 static bool runnerLooksNumericArg(const char *token) {
   if (!token || token[0] != '-' || !token[1]) return false;
@@ -539,6 +566,15 @@ int run(const char *paths[], int length) {
     }
 
     profileStart = activeProfile ? profileNow() : 0.0;
+
+    /* class main: entry point lewat AST (construct), bukan IR. Jalur IR
+     * hanya meng-emit call untuk deklarasi function main. */
+    if (runnerHasClassMain(node)) {
+      interpreter(node, error);
+      if (activeProfile) profileAdd(&activeProfile->execute, profileStart);
+      return (error && error->size > 0) ? 1 : 0;
+    }
+
     int status = executeIRError(cachedIr, node, error);
     if (activeProfile) profileAdd(&activeProfile->execute, profileStart);
 

@@ -27,7 +27,17 @@ static bool topLevelIsMainCall(Node *node, int id) {
  * IR (runUserMain di ir/execute.c). */
 static void runUserMain(Node *node, int root, RuntimeEnv *env, Error *error) {
   RuntimeValue fn = valueNull();
-  if (!semGet(env, "main", &fn) || fn.type != VALUE_FUNCTION || !fn.as.function) return;
+  if (!semGet(env, "main", &fn)) return;
+
+  /* class main: construct() adalah entry point — dukungan setara dengan
+   * function main. Auto-construct saat deklarasi sengaja dilewati
+   * (interpretClass) agar tidak jalan dua kali. */
+  if (fn.type == VALUE_OBJECT) {
+    classRunConstruct(node, fn, env, error, valueNull());
+    return;
+  }
+
+  if (fn.type != VALUE_FUNCTION || !fn.as.function) return;
   if (fn.as.function->paramLength != 0) return;
 
   for (AstDeclaration *d = node->ast[root].program.declarations; d; d = d->next)

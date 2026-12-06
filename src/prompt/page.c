@@ -98,13 +98,17 @@ static bool pageBodyEndsWithExpression(Node *node, int body) {
          last->asReturn.expression >= 0;
 }
 
-static RuntimeValue pageCallMain(RuntimeValue fn, RuntimeValue req, RuntimeValue res,
-                                 Error *error) {
+static RuntimeValue pageCallEntry(RuntimeValue fn, RuntimeValue self,
+                                  RuntimeValue req, RuntimeValue res,
+                                  Error *error) {
   if (fn.type != VALUE_FUNCTION || !fn.as.function) return valueNull();
   RuntimeFunction *function = fn.as.function;
 
   RuntimeEnv *local = semCreateEnv(function->closure);
   if (!local) return valueNull();
+
+  /* class main: construct() dipanggil dengan `this` = instance. */
+  if (self.type == VALUE_OBJECT) semSet(local, "this", self);
 
   int argc = function->paramLength < 2 ? function->paramLength : 2;
   for (int i = 0; i < argc; i++) {
@@ -209,19 +213,37 @@ bool pageRun(const char *route, RuntimeValue req, RuntimeValue res, Error *error
     return true; /* halaman ada tetapi error — 500 ditangani pemanggil */
   }
 
-  RuntimeValue main_fn = valueNull();
-  if (semGet(env, "main", &main_fn) && main_fn.type == VALUE_FUNCTION) {
-    RuntimeValue returned = pageCallMain(main_fn, req, res, local_error);
-    if (local_error && local_error->size > 0) {
-      printErrors(local_error);
-      local_error->size = 0;
+  RuntimeValue main_val = valueNull();
+  if (semGet(env, "main", &main_val)) {
+    RuntimeValue returned = valueNull();
+    bool has_entry = false;
+
+    if (main_val.type == VALUE_FUNCTION && main_val.as.function) {
+      returned = pageCallEntry(main_val, valueNull(), req, res, local_error);
+      has_entry = true;
+    } else if (main_val.type == VALUE_OBJECT) {
+      /* class main: construct() adalah entry point, setara function main. */
+      RuntimeValue ctor = valueNull();
+      if (valueObjectGet(main_val, "construct", &ctor) &&
+          ctor.type == VALUE_FUNCTION && ctor.as.function) {
+        returned = pageCallEntry(ctor, main_val, req, res, local_error);
+        has_entry = true;
+      }
     }
-    /* Return string = body (kalau halaman tidak menulis res.body). */
-    if (returned.type == VALUE_STRING && returned.as.string && returned.as.string[0]) {
-      RuntimeValue current = valueNull();
-      bool has_body = valueObjectGet(res, "body", &current) && current.type == VALUE_STRING &&
-                      current.as.string && current.as.string[0];
-      if (!has_body) valueObjectSet(&res, "body", valueString(returned.as.string));
+
+    if (has_entry) {
+      if (local_error && local_error->size > 0) {
+        printErrors(local_error);
+        local_error->size = 0;
+      }
+      /* Return string = body (kalau halaman tidak menulis res.body). */
+      if (returned.type == VALUE_STRING && returned.as.string && returned.as.string[0]) {
+        RuntimeValue current = valueNull();
+        bool has_body = valueObjectGet(res, "body", &current) &&
+                        current.type == VALUE_STRING && current.as.string &&
+                        current.as.string[0];
+        if (!has_body) valueObjectSet(&res, "body", valueString(returned.as.string));
+      }
     }
   }
 

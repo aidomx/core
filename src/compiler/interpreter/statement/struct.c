@@ -387,8 +387,14 @@ InterpreterResult interpretClass(Node *node, AstNode *ast, RuntimeEnv *env,
       /* construct() otomatis — memanggil sebelum binding supaya mutasi
        * field via append (valueObjectSet) tetap terlihat di instance.
        * allowInput=false: construct ber-param `input` tidak jalan saat
-       * deklarasi (belum ada program yang memakai class ini). */
-      classRunConstructExt(node, instance, env, error, valueNull(), false);
+       * deklarasi (belum ada program yang memakai class ini).
+       *
+       * Pengecualian: class bernama `main` adalah entry point. construct-nya
+       * dipanggil runner (page.c / main interpreter), bukan saat deklarasi,
+       * supaya tidak jalan dua kali dan return value-nya bisa dipakai
+       * sebagai body halaman. */
+      if (strcmp(name, "main") != 0)
+        classRunConstructExt(node, instance, env, error, valueNull(), false);
     }
   }
 
