@@ -77,6 +77,89 @@ static bool pageResolvePath(const char *route, char *out, size_t cap) {
   return false;
 }
 
+/* ==================== resolver nama controller ==================== */
+
+/* `Login` → `login`, `admin/Login` → `admin/Login` (segmen terakhir
+ * ditangani terpisah oleh pageLowerLastSegment). */
+static void pageLowerFirst(char *s) {
+  if (s && s[0] >= 'A' && s[0] <= 'Z') s[0] = (char)(s[0] - 'A' + 'a');
+}
+
+static void pageLowerLastSegment(char *s) {
+  char *slash = strrchr(s, '/');
+  pageLowerFirst(slash ? slash + 1 : s);
+}
+
+static bool pageFileExists(const char *path) {
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+/* Nama controller dari route string → path file halaman.
+ *
+ *   "Login"         → app/login.rp, fallback app/Login.rp
+ *   "admin/Login"   → app/admin/login.rp, fallback app/admin/Login.rp
+ *   "login.rp"      → app/login.rp
+ *   "app/login.rp"  → apa adanya
+ *
+ * Fallback `app/<nama>/main.rp` juga dicoba, sama seperti pageResolvePath. */
+static bool pageResolveModule(const char *module, char *out, size_t cap) {
+  if (!module || !module[0] || strstr(module, "..")) return false;
+
+  char name[512];
+  snprintf(name, sizeof(name), "%s", module);
+
+  /* Path eksplisit berakhiran .rp. */
+  size_t nlen = strlen(name);
+  if (nlen > 3 && !strcmp(name + nlen - 3, ".rp")) {
+    char candidate[PATH_MAX];
+    const char *rel = name;
+    if (rel[0] == '/') rel++;
+    if (!strncmp(rel, "app/", 4)) {
+      if (pageFileExists(rel)) {
+        snprintf(out, cap, "%s", rel);
+        return true;
+      }
+      return false;
+    }
+    snprintf(candidate, sizeof(candidate), "app/%s", rel);
+    if (pageFileExists(candidate)) {
+      snprintf(out, cap, "%s", candidate);
+      return true;
+    }
+    return false;
+  }
+
+  char lower[512], lowerSeg[512];
+  snprintf(lower, sizeof(lower), "%s", name);
+  snprintf(lowerSeg, sizeof(lowerSeg), "%s", name);
+  pageLowerFirst(lower);
+  pageLowerLastSegment(lowerSeg);
+
+  const char *bases[3];
+  int baseCount = 0;
+  bases[baseCount++] = lower;
+  if (strcmp(lowerSeg, lower) != 0) bases[baseCount++] = lowerSeg;
+  if (strcmp(name, lower) != 0 && strcmp(name, lowerSeg) != 0) bases[baseCount++] = name;
+
+  char candidate[PATH_MAX];
+  for (int i = 0; i < baseCount; i++) {
+    snprintf(candidate, sizeof(candidate), "app/%s.rp", bases[i]);
+    if (pageFileExists(candidate)) {
+      snprintf(out, cap, "%s", candidate);
+      return true;
+    }
+  }
+  for (int i = 0; i < baseCount; i++) {
+    snprintf(candidate, sizeof(candidate), "app/%s/main.rp", bases[i]);
+    if (pageFileExists(candidate)) {
+      snprintf(out, cap, "%s", candidate);
+      return true;
+    }
+  }
+  return false;
+}
+
 /* ==================== panggil main(req, res) ==================== */
 
 /* Body main diakhiri expression statement (`render(...)`) atau memang
@@ -137,10 +220,22 @@ static RuntimeValue pageCallEntry(RuntimeValue fn, RuntimeValue self,
 
 /* ==================== eksekusi halaman ==================== */
 
-bool pageRun(const char *route, RuntimeValue req, RuntimeValue res, Error *error) {
-  char path[PATH_MAX];
-  if (!pageResolvePath(route, path, sizeof(path))) return false;
+/* Return string = body (kalau halaman tidak menulis res.body). */
+static void pageApplyReturnedBody(RuntimeValue res, RuntimeValue returned) {
+  if (returned.type == VALUE_STRING && returned.as.string && returned.as.string[0]) {
+    RuntimeValue current = valueNull();
+    bool has_body = valueObjectGet(res, "body", &current) &&
+                    current.type == VALUE_STRING && current.as.string &&
+                    current.as.string[0];
+    if (!has_body) valueObjectSet(&res, "body", valueString(returned.as.string));
+  }
+}
 
+/* Jalankan satu file halaman. `entry` NULL/kosong = main() / class main
+ * construct(); selain itu nama method `main.<entry>` atau fungsi top-level
+ * `<entry>`. */
+static bool pageExecute(const char *path, const char *entry, RuntimeValue req,
+                        RuntimeValue res, Error *error) {
   Error *local_error = error ? error : createError(10);
   bool own_error = error == NULL;
 
@@ -214,7 +309,46 @@ bool pageRun(const char *route, RuntimeValue req, RuntimeValue res, Error *error
   }
 
   RuntimeValue main_val = valueNull();
-  if (semGet(env, "main", &main_val)) {
+  bool has_main = semGet(env, "main", &main_val);
+
+  if (entry && entry[0]) {
+    /* Handler bernama: `Login.handlerSubmit`. Utamakan method pada object
+     * `main` (class main), lalu fungsi top-level dengan nama yang sama. */
+    RuntimeValue fn = valueNull();
+    RuntimeValue self = valueNull();
+    bool found = false;
+
+    if (has_main && main_val.type == VALUE_OBJECT) {
+      RuntimeValue member = valueNull();
+      if (valueObjectGet(main_val, entry, &member) && member.type == VALUE_FUNCTION) {
+        fn = member;
+        self = main_val;
+        found = true;
+      }
+    }
+    if (!found) {
+      RuntimeValue top_fn = valueNull();
+      if (semGet(env, entry, &top_fn) && top_fn.type == VALUE_FUNCTION) {
+        fn = top_fn;
+        found = true;
+      }
+    }
+
+    if (!found) {
+      char msg[768];
+      snprintf(msg, sizeof(msg), "handler '%s' tidak ditemukan di %s", entry, path);
+      fprintf(stderr, "serve: %s\n", msg);
+      valueObjectSet(&res, "status", valueNumber(500));
+      valueObjectSet(&res, "body", valueString(msg));
+    } else {
+      RuntimeValue returned = pageCallEntry(fn, self, req, res, local_error);
+      if (local_error && local_error->size > 0) {
+        printErrors(local_error);
+        local_error->size = 0;
+      }
+      pageApplyReturnedBody(res, returned);
+    }
+  } else if (has_main) {
     RuntimeValue returned = valueNull();
     bool has_entry = false;
 
@@ -236,17 +370,44 @@ bool pageRun(const char *route, RuntimeValue req, RuntimeValue res, Error *error
         printErrors(local_error);
         local_error->size = 0;
       }
-      /* Return string = body (kalau halaman tidak menulis res.body). */
-      if (returned.type == VALUE_STRING && returned.as.string && returned.as.string[0]) {
-        RuntimeValue current = valueNull();
-        bool has_body = valueObjectGet(res, "body", &current) &&
-                        current.type == VALUE_STRING && current.as.string &&
-                        current.as.string[0];
-        if (!has_body) valueObjectSet(&res, "body", valueString(returned.as.string));
-      }
+      pageApplyReturnedBody(res, returned);
     }
   }
 
   if (own_error) local_error = NULL;
   return true;
+}
+
+bool pageRun(const char *route, RuntimeValue req, RuntimeValue res, Error *error) {
+  char path[PATH_MAX];
+  if (!pageResolvePath(route, path, sizeof(path))) return false;
+  return pageExecute(path, NULL, req, res, error);
+}
+
+/* Route handler string: `Login` atau `Login.handlerSubmit`. Modul `Login`
+ * merujuk `app/login.rp`; `Login.handlerSubmit` memanggil method
+ * `handlerSubmit` di file yang sama. */
+bool pageRunSpec(const char *spec, RuntimeValue req, RuntimeValue res, Error *error) {
+  if (!spec || !spec[0]) return false;
+
+  char module[512];
+  const char *entry = NULL;
+
+  size_t slen = strlen(spec);
+  const char *dot = strrchr(spec, '.');
+  /* Titik terakhir yang bukan ekstensi `.rp` memisahkan modul dan entry. */
+  if (dot && !(slen > 3 && !strcmp(dot, ".rp"))) {
+    size_t len = (size_t)(dot - spec);
+    if (len == 0 || len >= sizeof(module)) return false;
+    memcpy(module, spec, len);
+    module[len] = '\0';
+    entry = dot + 1;
+    if (!entry[0]) return false;
+  } else {
+    snprintf(module, sizeof(module), "%s", spec);
+  }
+
+  char path[PATH_MAX];
+  if (!pageResolveModule(module, path, sizeof(path))) return false;
+  return pageExecute(path, entry, req, res, error);
 }
