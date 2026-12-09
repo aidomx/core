@@ -384,6 +384,42 @@ static bool serveUserServerRunning(int *portOut) {
 
 #endif
 
+/* ==================== build statis (rupa go build) ==================== */
+
+/* Jalankan serve.rp tanpa membuka listener, lalu crawl route app-nya dan
+ * tulis hasilnya ke `dest`. Tidak perlu build.rp: route dev yang sama
+ * dipakai ulang untuk emisi. Return 2 bila serve.rp bukan app-style
+ * (http.createServer) supaya rupa go bisa jatuh ke build.rp/entry. */
+int serveBuild(const char *path, const char *dest, const char *base, bool detail) {
+  (void)detail;
+  httpSetAppListenBlocking(false);
+  httpSetBuildMode(true);
+
+  ServeApp app = {0};
+  app.error = createError(10);
+  if (!serveExecScript(path, &app)) {
+    httpSetBuildMode(false);
+    return 1;
+  }
+  if (!httpHasApp()) {
+    /* serve.rp gaya `http.server(...)`/manual tidak bisa di-crawl; hentikan
+     * listener yang sempat dibuat supaya proses build tidak menggantung. */
+    httpStopAllServers();
+    httpSetBuildMode(false);
+    return 2;
+  }
+
+  int pages = 0, assets = 0;
+  bool ok = httpBuildStatic(dest, base, &pages, &assets);
+  httpSetBuildMode(false);
+  if (!ok) {
+    fprintf(stderr, "build: emisi statis gagal\n");
+    return 1;
+  }
+  printf("build: %d halaman, %d aset → %s\n", pages, assets, dest);
+  return 0;
+}
+
 int serveRun(const char *path, const char *watchExtra, int portFallback, bool detail,
              bool hotReload, const char *const *hotPaths, int hotCount) {
 #if !SERVE_SOCK

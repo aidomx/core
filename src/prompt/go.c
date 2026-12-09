@@ -72,6 +72,15 @@ typedef struct GoSettings {
   char *dbpass;
 } GoSettings;
 
+typedef struct GoBuild {
+  /* Emisi statis `rupa go build`: folder tujuan. Template `{root}` →
+   * akar project; default "{root}/dist". */
+  char *dest;
+  /* Prefix absolut untuk 404.html bila situs dilayani di subpath
+   * (mis. "/rupadocs/"). Kosong = akar domain. */
+  char *base;
+} GoBuild;
+
 typedef struct GoSpec {
   char *name;
   char *author;
@@ -90,6 +99,8 @@ typedef struct GoSpec {
   bool haveSettings;
   /* View engine: `view.engine` — default "rpx" (tidak perlu ditulis). */
   char *viewEngine;
+  /* Build statis: `build.dest` / `build.base`. */
+  GoBuild build;
   /* Hot reload (rupa go dev) — hot.reload / hot.list. */
   GoHot hot;
   /* alias_paths — map "@nama": path (template {root}). */
@@ -216,6 +227,13 @@ static void goSpecApply(GoSpec *c, const char *section, const char *subsection,
     return;
   }
 
+  /* build: emisi statis `rupa go build` (dest/base). */
+  if (section && !strcmp(section, "build")) {
+    if (!strcmp(key, "dest")) c->build.dest = gcstrdup(value);
+    else if (!strcmp(key, "base")) c->build.base = gcstrdup(value);
+    return;
+  }
+
   /* Section settings (design web): host/port/protocol + list vps. */
   if (section && !strcmp(section, "settings")) {
     c->haveSettings = true;
@@ -246,6 +264,9 @@ static void goSpecApply(GoSpec *c, const char *section, const char *subsection,
   else if (!strcmp(key, "debug")) (void)goSpecParseBool(value, &c->debug);
   else if (!strcmp(key, "release")) (void)goSpecParseBool(value, &c->release);
   else if (!strcmp(key, "domain")) c->domain = gcstrdup(value);
+  /* Bentuk ringkas: `build: "{root}/dist"` = folder tujuan emisi statis.
+   * Bentuk map `build: { dest, base }` tetap didukung. */
+  else if (!strcmp(key, "build")) c->build.dest = gcstrdup(value);
 }
 
 static GoSpec goSpecDefaults(void) {
@@ -261,6 +282,8 @@ static GoSpec goSpecDefaults(void) {
   c.release = false;
   c.domain = gcstrdup("-");
   c.viewEngine = gcstrdup("rpx");
+  c.build.dest = gcstrdup("{root}/dist");
+  c.build.base = gcstrdup("");
   c.settings.host = gcstrdup("127.0.0.1");
   c.settings.port = gcstrdup("8000");
   c.settings.protocol = gcstrdup("http");
@@ -454,7 +477,7 @@ static void goSpecApplyMap(GoSpec *c, const char *section, const char *key,
   const char *target = section;
   if ((!target || !*target) && key &&
       (!strcmp(key, "settings") || !strcmp(key, "alias_paths") ||
-       !strcmp(key, "view")))
+       !strcmp(key, "view") || !strcmp(key, "build")))
     target = key;
   if (!target || !*target) return;
 
@@ -510,6 +533,11 @@ static void goSpecProcessLine(GoSpec *c, char *line, int indent, char *section,
   }
   *colon = '\0';
   char *key = goSpecTrim(t);
+  /* Nilai berkutip tetap skalar meski diawali `{`/`[` — mis.
+   * `build: "{root}/dist"` bukan map inline. */
+  char *rawValue = colon + 1;
+  while (*rawValue && isspace((unsigned char)*rawValue)) rawValue++;
+  bool quotedValue = (*rawValue == '"' || *rawValue == '\'');
   char *value = goSpecTrim(colon + 1);
   size_t vl = strlen(value);
   if (vl && value[vl - 1] == ',') value[vl - 1] = '\0';
@@ -539,11 +567,11 @@ static void goSpecProcessLine(GoSpec *c, char *line, int indent, char *section,
     k = dot + 1;
   }
 
-  if (value[0] == '[') {
+  if (!quotedValue && value[0] == '[') {
     goSpecApplyList(c, sec, k, value);
     return;
   }
-  if (value[0] == '{') {
+  if (!quotedValue && value[0] == '{') {
     goSpecApplyMap(c, sec, k, value);
     return;
   }
@@ -724,6 +752,34 @@ static void goSpecResolveRoot(GoSpec *c, const char *specDir) {
   bool needSep = specDir[strlen(specDir) - 1] != '/';
   snprintf(joined, need, "%s%s%s", specDir, needSep ? "/" : "", r);
   c->root = joined;
+}
+
+/* Resolve template `build.dest`: `{root}` → akar project, path relatif
+ * digabung ke akar project. Hasil: path absolut. */
+static void goBuildDestPath(const GoSpec *spec, char *out, size_t cap) {
+  const char *tmpl =
+      (spec->build.dest && *spec->build.dest) ? spec->build.dest : "{root}/dist";
+  const char *root = (spec->root && *spec->root) ? spec->root : ".";
+  char expanded[PATH_MAX * 2];
+  size_t used = 0;
+  for (const char *p = tmpl; *p;) {
+    if (!strncmp(p, "{root}", 6)) {
+      int n = snprintf(expanded + used, sizeof(expanded) - used, "%s", root);
+      if (n < 0 || (size_t)n >= sizeof(expanded) - used) break;
+      used += (size_t)n;
+      p += 6;
+    } else {
+      if (used + 1 < sizeof(expanded)) expanded[used++] = *p;
+      p++;
+    }
+  }
+  expanded[used] = '\0';
+  if (expanded[0] == '/')
+    snprintf(out, cap, "%s", expanded);
+  else if (!strcmp(expanded, "."))
+    snprintf(out, cap, "%s", root);
+  else
+    snprintf(out, cap, "%s/%s", root, expanded);
 }
 
 /* Resolve alias_paths: `{root}` → akar project, target relatif → root,
@@ -1167,6 +1223,12 @@ int goCompile(const char *paths[], int length) {
       printf("rupa go:   %s -> %s\n", spec.aliases[i].name, spec.aliases[i].target);
     printf("rupa go: view: engine=%s\n",
            spec.viewEngine ? spec.viewEngine : "rpx");
+    {
+      char buildDest[PATH_MAX * 2];
+      goBuildDestPath(&spec, buildDest, sizeof(buildDest));
+      printf("rupa go: build: dest=%s base=%s\n", buildDest,
+             spec.build.base && *spec.build.base ? spec.build.base : "/");
+    }
     /* Database — selalu tampil (kredensial disamarkan; keberadaannya
      * penting untuk verifikasi konfigurasi sebelum emisi). */
     printf("rupa go: db: host=%s port=%s name=%s user=%s pass=%s\n",
@@ -1181,28 +1243,53 @@ int goCompile(const char *paths[], int length) {
   /* Modul `spec from rupa` — expose konfigurasi ke user code
    * (net.connect(spec.settings.host, spec.settings.port)). Object
    * bertag __spec: print ditolak (provenance, lihat value.c). */
+  char specBuildDest[PATH_MAX * 2];
+  goBuildDestPath(&spec, specBuildDest, sizeof(specBuildDest));
   specModuleProvide(specModuleBuild(
       spec.settings.host, spec.settings.port, spec.settings.protocol,
       spec.settings.dbhost, spec.settings.dbport, spec.settings.dbname,
-      spec.settings.dbuser, spec.domain, spec.root, spec.viewEngine));
+      spec.settings.dbuser, spec.domain, spec.root, spec.viewEngine,
+      specBuildDest, spec.build.base));
 
   int status = 0;
   if (opt.mode && !strcmp(opt.mode, "build")) {
-    /* build: `build.rp` di root project menang atas entry — polanya sama
-     * dengan serve.rp pada mode dev. Script itu pemilik emisi (mis.
-     * menulis dist/ statis); runner hanya menyediakan modul `spec`.
-     * Tanpa build.rp, entry dijalankan sekali seperti sebelumnya. */
-    char buildBuf[PATH_MAX + 32];
-    snprintf(buildBuf, sizeof(buildBuf), "%s/build.rp", goProjectRoot());
-    if (goFileExists(buildBuf)) {
-      if (opt.detail || specRelease)
-        printf("rupa go: build: %s\n", buildBuf);
-      status = goRunFile(buildBuf, &opt);
-    } else {
-      if (opt.detail || specRelease)
-        printf("rupa go: build mode — tidak ada build.rp, menjalankan %s\n",
-               opt.path);
-      status = goRunFile(opt.path, &opt);
+    /* build: emisi statis otomatis dari route serve.rp (app-style).
+     * `build.rp` tetap didukung sebagai escape hatch untuk emisi custom;
+     * entry app/main.rp dijalankan sekali bila keduanya tidak ada. */
+    char buildDest[PATH_MAX * 2];
+    goBuildDestPath(&spec, buildDest, sizeof(buildDest));
+    const char *buildBase = spec.build.base;
+    if (!buildBase || !*buildBase) {
+      const char *envBase = getenv("DOCS_BASE");
+      if (envBase && *envBase) buildBase = envBase;
+    }
+
+    bool handled = false;
+    char serveBuf[PATH_MAX + 32];
+    snprintf(serveBuf, sizeof(serveBuf), "%s/serve.rp", goProjectRoot());
+    if (goFileExists(serveBuf)) {
+      int s = serveBuild(serveBuf, buildDest, buildBase,
+                         opt.detail || specRelease);
+      if (s != 2) {
+        status = s;
+        handled = true;
+      } else if (opt.detail || specRelease) {
+        printf("rupa go: build: serve.rp bukan app-style — fallback\n");
+      }
+    }
+    if (!handled) {
+      char buildBuf[PATH_MAX + 32];
+      snprintf(buildBuf, sizeof(buildBuf), "%s/build.rp", goProjectRoot());
+      if (goFileExists(buildBuf)) {
+        if (opt.detail || specRelease)
+          printf("rupa go: build: %s\n", buildBuf);
+        status = goRunFile(buildBuf, &opt);
+      } else {
+        if (opt.detail || specRelease)
+          printf("rupa go: build mode — tidak ada serve.rp app/build.rp, "
+                 "menjalankan %s\n", opt.path);
+        status = goRunFile(opt.path, &opt);
+      }
     }
   } else if (opt.mode && !strcmp(opt.mode, "dev")) {
     /* dev: serve.rp di root project menang — runner penuh dengan hot
