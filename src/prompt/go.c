@@ -88,6 +88,8 @@ typedef struct GoSpec {
   char *domain;
   GoSettings settings;
   bool haveSettings;
+  /* View engine: `view.engine` — default "rpx" (tidak perlu ditulis). */
+  char *viewEngine;
   /* Hot reload (rupa go dev) — hot.reload / hot.list. */
   GoHot hot;
   /* alias_paths — map "@nama": path (template {root}). */
@@ -208,6 +210,12 @@ static void goSpecApply(GoSpec *c, const char *section, const char *subsection,
     return;
   }
 
+  /* view.engine: "rpx" (default) / "markdown". */
+  if (section && !strcmp(section, "view")) {
+    if (!strcmp(key, "engine")) c->viewEngine = gcstrdup(value);
+    return;
+  }
+
   /* Section settings (design web): host/port/protocol + list vps. */
   if (section && !strcmp(section, "settings")) {
     c->haveSettings = true;
@@ -252,6 +260,7 @@ static GoSpec goSpecDefaults(void) {
   c.debug = false;
   c.release = false;
   c.domain = gcstrdup("-");
+  c.viewEngine = gcstrdup("rpx");
   c.settings.host = gcstrdup("127.0.0.1");
   c.settings.port = gcstrdup("8000");
   c.settings.protocol = gcstrdup("http");
@@ -444,7 +453,8 @@ static void goSpecApplyMap(GoSpec *c, const char *section, const char *key,
                            const char *value) {
   const char *target = section;
   if ((!target || !*target) && key &&
-      (!strcmp(key, "settings") || !strcmp(key, "alias_paths")))
+      (!strcmp(key, "settings") || !strcmp(key, "alias_paths") ||
+       !strcmp(key, "view")))
     target = key;
   if (!target || !*target) return;
 
@@ -1155,6 +1165,8 @@ int goCompile(const char *paths[], int length) {
     printf("rupa go: alias_paths: %d\n", spec.aliasCount);
     for (int i = 0; i < spec.aliasCount; i++)
       printf("rupa go:   %s -> %s\n", spec.aliases[i].name, spec.aliases[i].target);
+    printf("rupa go: view: engine=%s\n",
+           spec.viewEngine ? spec.viewEngine : "rpx");
     /* Database — selalu tampil (kredensial disamarkan; keberadaannya
      * penting untuk verifikasi konfigurasi sebelum emisi). */
     printf("rupa go: db: host=%s port=%s name=%s user=%s pass=%s\n",
@@ -1172,17 +1184,26 @@ int goCompile(const char *paths[], int length) {
   specModuleProvide(specModuleBuild(
       spec.settings.host, spec.settings.port, spec.settings.protocol,
       spec.settings.dbhost, spec.settings.dbport, spec.settings.dbname,
-      spec.settings.dbuser, spec.domain, spec.root));
+      spec.settings.dbuser, spec.domain, spec.root, spec.viewEngine));
 
   int status = 0;
   if (opt.mode && !strcmp(opt.mode, "build")) {
-    /* Design: build bisa ditunda — perlu kestabilan bahasa dalam
-     * mengolah masing-masing target. Kerangka: pipeline jalan, emisi
-     * menyusul. */
-    if (opt.detail || specRelease)
-      printf("rupa go: build mode — emisi target '%s' menyusul (design rupa_go.txt)\n",
-             opt.target ? opt.target : "-");
-    status = goRunFile(opt.path, &opt);
+    /* build: `build.rp` di root project menang atas entry — polanya sama
+     * dengan serve.rp pada mode dev. Script itu pemilik emisi (mis.
+     * menulis dist/ statis); runner hanya menyediakan modul `spec`.
+     * Tanpa build.rp, entry dijalankan sekali seperti sebelumnya. */
+    char buildBuf[PATH_MAX + 32];
+    snprintf(buildBuf, sizeof(buildBuf), "%s/build.rp", goProjectRoot());
+    if (goFileExists(buildBuf)) {
+      if (opt.detail || specRelease)
+        printf("rupa go: build: %s\n", buildBuf);
+      status = goRunFile(buildBuf, &opt);
+    } else {
+      if (opt.detail || specRelease)
+        printf("rupa go: build mode — tidak ada build.rp, menjalankan %s\n",
+               opt.path);
+      status = goRunFile(opt.path, &opt);
+    }
   } else if (opt.mode && !strcmp(opt.mode, "dev")) {
     /* dev: serve.rp di root project menang — runner penuh dengan hot
      * reload (port milik runner, reload tidak melepas bind). Tanpa
