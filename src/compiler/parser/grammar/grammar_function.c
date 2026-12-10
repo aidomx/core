@@ -3,20 +3,33 @@
 int grammarParseFunction(Request *r, int a, int b, int limit, int *pos) {
   Token *t = r->tokens;
 
-  /* `pub a() {}` (design fn): keyword pub membuka deklarasi fungsi
-   * publik. Default tanpa pub = private — tidak ikut export otomatis. */
+  /* Modifier deklarasi: `pub` (publik) dan `async` (fungsi promise),
+   * boleh dalam urutan mana pun: `pub async f()`, `async pub f()`. */
   bool isPub = false;
-  if (t->data[a].type == KEYWORD && t->data[a].value &&
-      !strcmp(t->data[a].value, "pub")) {
-    isPub = true;
-    a++;
-    while (a < b && grammarIsWhitespace(t, a))
-      a++;
+  bool isAsyncDecl = false;
+  for (;;) {
+    if (a < b && t->data[a].type == KEYWORD && t->data[a].value) {
+      if (!isPub && !strcmp(t->data[a].value, "pub")) {
+        isPub = true;
+        a++;
+      } else if (!isAsyncDecl && !strcmp(t->data[a].value, "async")) {
+        isAsyncDecl = true;
+        a++;
+      } else {
+        break;
+      }
+      while (a < b && grammarIsWhitespace(t, a))
+        a++;
+      continue;
+    }
+    break;
   }
 
   // name(...) { } => function, name(...) => call
-  if (t->data[a].type != IDENTIFIER || a + 1 >= b ||
-      t->data[a + 1].type != LPAREN)
+  /* LITERAL_ID diterima sebagai nama: lexer dapat menormalkan identifier
+   * setelah keyword (mis. `async getData()`) menjadi LITERAL_ID. */
+  if ((t->data[a].type != IDENTIFIER && t->data[a].type != LITERAL_ID) ||
+      a + 1 >= b || t->data[a + 1].type != LPAREN)
     return GRAMMAR_NO_MATCH;
 
   int c = grammarMatchClose(t, a + 1, limit, LPAREN, RPAREN);
@@ -141,6 +154,12 @@ int grammarParseFunction(Request *r, int a, int b, int limit, int *pos) {
       head = typeEnd + 1;
     }
   }
+
+  /* `async f() {}` — gula untuk return type `promise`; call menghasilkan
+   * handle {status, data, error}. Anotasi eksplisit (`async f(): promise`)
+   * tidak ditimpa. */
+  if (isAsyncDecl && returnType < 0)
+    returnType = createTypeNode(r->node, "promise");
 
   if (head < limit && t->data[head].type == LBRACE) {
     int close = grammarMatchClose(t, head, limit, LBRACE, RBRACE);

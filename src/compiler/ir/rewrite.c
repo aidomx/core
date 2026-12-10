@@ -49,5 +49,6 @@ IRModule *rewrite(Node *node, int root, IRModule *ir) {
   IRBuilder b;
   builderInit(&b, node, ir);
   buildProgram(&b, node, root);
+  irOptimize(ir);
   return ir;
 }

@@ -88,15 +88,96 @@ int grammarParseAsyncExpr(Request *r, int a, int b) {
   return createAsync(r->node, request, -1, -1, loaderId, timeoutId);
 }
 
+/* `(await expr){loader, timeout}` — opsi loader/timeout menempel pada
+ * await. loader: referensi identifier (`loader`) atau deklarasi inline
+ * (`loader() { ... }`); timeout: angka literal atau referensi variabel.
+ * Blok opsi wajib; `await expr` tanpa blok memakai grammar lama. */
+int grammarParseAwaitOptions(Request *r, int a, int b) {
+  Token *t = r->tokens;
+  if (a >= b || t->data[a].type != LPAREN) return GRAMMAR_NO_MATCH;
+
+  int close = grammarMatchClose(t, a, b, LPAREN, RPAREN);
+  if (close < 0) return GRAMMAR_NO_MATCH;
+
+  int inner = a + 1;
+  while (inner < close && grammarIsWhitespace(t, inner)) inner++;
+  if (inner >= close || t->data[inner].type != KEYWORD || !t->data[inner].value ||
+      strcmp(t->data[inner].value, "await"))
+    return GRAMMAR_NO_MATCH;
+
+  int open = close + 1;
+  while (open < b && grammarIsWhitespace(t, open)) open++;
+  if (open >= b || t->data[open].type != LBRACE) return GRAMMAR_NO_MATCH;
+  int end = grammarMatchClose(t, open, b, LBRACE, RBRACE);
+  if (end < 0) return GRAMMAR_NO_MATCH;
+  for (int i = end + 1; i < b; i++)
+    if (!grammarIsWhitespace(t, i) && t->data[i].type != COMMENT) return GRAMMAR_NO_MATCH;
+
+  int awaited = grammarParseAwaitExpr(r, inner, close);
+  if (awaited < 0) return -1;
+  /* Buang wrapper Await dari `(await expr)`: node opsi menyimpan
+   * expression-nya langsung agar tidak ada await bersarang. */
+  if (r->node->ast[awaited].type == NODE_AWAIT)
+    awaited = r->node->ast[awaited].await.expression;
+
+  int comma = -1, depth = 0;
+  for (int i = open + 1; i < end; i++) {
+    TokenType q = t->data[i].type;
+    if (q == LPAREN || q == LBLOCK || q == LBRACE)
+      depth++;
+    else if (q == RPAREN || q == RBLOCK || q == RBRACE)
+      depth--;
+    else if (q == COMMA && depth == 0) {
+      comma = i;
+      break;
+    }
+  }
+  if (comma < 0) return -1;
+
+  int ls = open + 1, le = comma;
+  while (ls < le && grammarIsWhitespace(t, ls)) ls++;
+  while (le > ls && grammarIsWhitespace(t, le - 1)) le--;
+  if (ls >= le) return -1;
+
+  int loader = -1;
+  if (t->data[ls].type == IDENTIFIER || t->data[ls].type == LITERAL_ID) {
+    if (ls + 1 < le && t->data[ls + 1].type == LPAREN) {
+      /* loader inline: `loader() { ... }` — deklarasi fungsi tanpa pub. */
+      int pos = -1;
+      loader = grammarParseFunction(r, ls, le, le, &pos);
+      if (loader < 0) return -1;
+    } else {
+      loader = createId(r->node, t->data[ls].value);
+    }
+  }
+  if (loader < 0) return -1;
+
+  int ts = comma + 1, te = end;
+  while (ts < te && grammarIsWhitespace(t, ts)) ts++;
+  while (te > ts && grammarIsWhitespace(t, te - 1)) te--;
+  if (ts >= te) return -1;
+
+  int timeout = -1;
+  if (t->data[ts].type == NUMBER)
+    timeout = createNumber(r->node, strtoll(t->data[ts].value, NULL, 10));
+  else if (t->data[ts].type == IDENTIFIER || t->data[ts].type == LITERAL_ID)
+    timeout = createId(r->node, t->data[ts].value);
+  if (timeout < 0) return -1;
+
+  return createAwaitOptions(r->node, awaited, loader, timeout);
+}
+
 int grammarParseAwaitExpr(Request *r, int a, int b) {
   Token *t = r->tokens;
   if (a >= b || t->data[a].type != KEYWORD || strcmp(t->data[a].value, "await"))
     return GRAMMAR_NO_MATCH;
 
-  /* await is a prefix expression. Stop its operand at the first top-level
-   * binary operator or member access (.) so that:
-   *   `await value != null` means `(await value) != null`
-   *   `await users.data` means `(await users).data` */
+  /* await adalah prefix expression: operand-nya rantai postfix penuh
+   * (member/call/subscript), berhenti di operator biner pertama:
+   *   `await db.getUser()` berarti `await (db.getUser())`
+   *   `await value != null` berarti `(await value) != null`
+   * Member access TIDAK memotong operand — tanpa ini, `db.getUser()`
+   * terpecah menjadi `(await db) . getUser()` dan call-nya gagal. */
   int paren = 0, block = 0, brace = 0, split = -1;
   for (int i = a + 1; i < b; i++) {
     TokenType q = t->data[i].type;
@@ -113,7 +194,7 @@ int grammarParseAwaitExpr(Request *r, int a, int b) {
     else if (q == RBRACE)
       brace--;
     else if (paren == 0 && block == 0 && brace == 0 &&
-             (q == DOT || getPrecedence(&t->data[i]) >= 0)) {
+             getPrecedence(&t->data[i]) >= 0) {
       split = i;
       break;
     }

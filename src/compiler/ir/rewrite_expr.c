@@ -417,6 +417,18 @@ IRValue *buildNode(IRBuilder *b, int id) {
     return res;
   }
 
+  case NODE_ASYNC:
+  case NODE_AWAIT: {
+    /* async/await di posisi ekspresi (RHS assignment, argumen, return):
+     * implementasi runtime penuh ada di interpreter (event loop + handle),
+     * jadi trampoline dengan result temp — sama seperti statement-nya di
+     * buildStatement, tetapi nilainya dipakai, bukan dibuang. */
+    IRInstruction *in = irInterp(id, nullType());
+    IRValue *res = in->result;
+    irEmit(b->block, in);
+    return cacheOp(b, id, res);
+  }
+
   case NODE_FUNCTION_DECL: {
     /* Anonymous function (arrow) di posisi ekspresi: closure dibuat
      * runtime oleh interpreter (menangkap env saat evaluasi) —

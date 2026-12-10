@@ -80,7 +80,9 @@ RuntimeValue execCall(IRMachine *m, IRValue *callee, IRValue **args, size_t coun
       else
         semSet(local, pname, machineGet(m, args[i]));
     }
+    int errBefore = m->error ? m->error->size : 0;
     InterpreterResult r = interpretNode(function->node, function->body, local, m->error);
+    int errAfter = m->error ? m->error->size : 0;
     /* Nama fungsi untuk pesan error kontrak return-type. */
     const char *fname = NULL;
     if (function->name >= 0 && function->name < function->node->length) {
@@ -89,7 +91,27 @@ RuntimeValue execCall(IRMachine *m, IRValue *callee, IRValue **args, size_t coun
       else if (nn->type == NODE_LITERAL_ID) fname = nn->string.value;
     }
     /* void enforcement (sejajar IR_RETURN & interpretCall):
-     * `foo(): void { return v }` dengan v non-null = TypeError fatal. */
+     * `foo(): void { return v }` dengan v non-null = TypeError fatal.
+     * `: promise` = fungsi async: hasil dibungkus handle, bukan dicek
+     * terhadap tipe `promise`. */
+    bool isPromise = false;
+    if (function->returnType >= 0) {
+      char tn[128];
+      if (formatAstTypeName(function->node, function->returnType, tn, sizeof(tn)) &&
+          !strcmp(tn, "promise"))
+        isPromise = true;
+    }
+    if (isPromise) {
+      /* Error runtime di body (flow normal tapi error bertambah, atau
+       * FLOW_ERROR) menjadi status ERROR, bukan fatal. */
+      if (errAfter > errBefore) {
+        const char *msg = m->error->info[errBefore].message;
+        m->error->size = errBefore;
+        return valueAsyncHandle("ERROR", valueNull(),
+                                valueString(msg ? msg : "Request failed"));
+      }
+      return valueAsyncHandle("SUCCESS", r.value, valueNull());
+    }
     if (r.flow == FLOW_RETURN && function->returnType >= 0) {
       char typeName[256];
       if (formatAstTypeName(function->node, function->returnType, typeName, sizeof(typeName))) {
@@ -133,8 +155,24 @@ RuntimeValue execCall(IRMachine *m, IRValue *callee, IRValue **args, size_t coun
         for (size_t i = 0; i < count; i++)
           argv[i] = machineGet(m, args[i]);
       }
+      int errBefore = m->error ? m->error->size : 0;
       RuntimeValue out = execFunction(m, fn, argv, (int)count);
       gcfree(argv);
+      /* Fungsi `: promise`: error runtime di body menjadi status ERROR.
+       * Halt yang dipicu error itu dibatalkan agar program lanjut; daftar
+       * error di-rollback supaya tidak dicetak sebagai fatal. */
+      if (fn->return_type && fn->return_type->name &&
+          !strcmp(fn->return_type->name, "promise") && m->error &&
+          m->error->size > errBefore) {
+        const char *msg = m->error->info[errBefore].message;
+        m->error->size = errBefore;
+        if (m->haltLink)
+          *m->haltLink = false;
+        else
+          m->halt = false;
+        return valueAsyncHandle("ERROR", valueNull(),
+                                valueString(msg ? msg : "Request failed"));
+      }
       return out;
     }
   }

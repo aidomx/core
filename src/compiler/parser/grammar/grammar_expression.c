@@ -58,6 +58,10 @@ int grammarParseExprBuild(Request *r, int a, int b) {
   int asyncId = grammarParseAsyncExpr(r, a, b);
   if (asyncId != GRAMMAR_NO_MATCH)
     return asyncId;
+  /* `(await expr){loader, timeout}` harus dicek sebelum kurung biasa. */
+  int awaitOpts = grammarParseAwaitOptions(r, a, b);
+  if (awaitOpts != GRAMMAR_NO_MATCH)
+    return awaitOpts;
   int awaitId = grammarParseAwaitExpr(r, a, b);
   if (awaitId != GRAMMAR_NO_MATCH)
     return awaitId;

@@ -111,8 +111,19 @@ void fmtNode(Formatter *f, Node *node, int id) {
     fmtAsync(f, node, id);
     break;
   case NODE_AWAIT:
-    fmtStr(f, "await ");
-    fmtNode(f, node, n->await.expression);
+    if (n->await.loader >= 0) {
+      /* (await expr){loader, timeout} */
+      fmtStr(f, "(await ");
+      fmtNode(f, node, n->await.expression);
+      fmtStr(f, "){");
+      fmtNode(f, node, n->await.loader);
+      fmtStr(f, ", ");
+      fmtNode(f, node, n->await.timeout);
+      fmtStr(f, "}");
+    } else {
+      fmtStr(f, "await ");
+      fmtNode(f, node, n->await.expression);
+    }
     break;
   case NODE_CASE:
     fmtCase(f, node, id);

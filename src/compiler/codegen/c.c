@@ -667,24 +667,46 @@ static void emitInstruction(CGen *g, IRInstruction *i, const char *env, const ch
               i->data.store.isConst ? "true" : "false", err, line, row);
     }
     break;
-  case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD: {
-    const char *op = opString(i->op);
-    if (!op) { fail(g, "unsupported arithmetic opcode"); return; }
-    emitTempAssignPrefix(g, i->result);
-    fputs("rupa_binary(", fp); cstr(fp, op); fputs(", ", fp);
-    emitValue(g, NULL, i->data.binary.left, env); fputs(", ", fp);
-    emitValue(g, NULL, i->data.binary.right, env); fputs(", ", fp); fputs(err, fp); fputs(")", fp);
-    if (i->result && i->result->kind == IR_VALUE_TEMP) fputs(";\n", fp);
-    break;
-  }
+  case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MOD:
   case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE: {
-    const char *op = i->op == IR_EQ ? "==" : i->op == IR_NE ? "!=" : i->op == IR_LT ? "<" :
-                     i->op == IR_LE ? "<=" : i->op == IR_GT ? ">" : ">=";
-    emitTempAssignPrefix(g, i->result);
-    fprintf(fp, "valueCompare("); cstr(fp, op); fputs(", ", fp);
+    /* optimize.c mem-fuse `op t <- ...; store x <- t` menjadi satu
+     * instruksi dengan result = x. Temp tetap ditulis langsung; target
+     * bernama ditulis lewat rupa_store agar cek const + ConstError
+     * berperilaku sama dengan IR_STORE asli. */
+    bool named = i->result && i->result->kind != IR_VALUE_TEMP;
+    if (named) {
+      fprintf(fp, "  if (!rupa_store(%s, ", env);
+      cstr(fp, i->result->data.name);
+      fputs(", ", fp);
+    } else {
+      emitTempAssignPrefix(g, i->result);
+    }
+    if (i->op == IR_ADD || i->op == IR_SUB || i->op == IR_MUL ||
+        i->op == IR_DIV || i->op == IR_MOD) {
+      const char *op = opString(i->op);
+      if (!op) { fail(g, "unsupported arithmetic opcode"); return; }
+      fputs("rupa_binary(", fp); cstr(fp, op); fputs(", ", fp);
+    } else {
+      const char *op = i->op == IR_EQ ? "==" : i->op == IR_NE ? "!=" : i->op == IR_LT ? "<" :
+                       i->op == IR_LE ? "<=" : i->op == IR_GT ? ">" : ">=";
+      fprintf(fp, "valueCompare("); cstr(fp, op); fputs(", ", fp);
+    }
     emitValue(g, NULL, i->data.binary.left, env); fputs(", ", fp);
-    emitValue(g, NULL, i->data.binary.right, env); fputs(")", fp);
-    if (i->result && i->result->kind == IR_VALUE_TEMP) fputs(";\n", fp);
+    emitValue(g, NULL, i->data.binary.right, env);
+    if (i->op == IR_ADD || i->op == IR_SUB || i->op == IR_MUL ||
+        i->op == IR_DIV || i->op == IR_MOD)
+      fputs(", ", fp), fputs(err, fp);
+    fputs(")", fp);
+    if (named) {
+      int line = 0, row = 0;
+      if (g->ast && i->storeNodeId >= 0 && i->storeNodeId < g->ast->length) {
+        line = g->ast->ast[i->storeNodeId].line;
+        row = g->ast->ast[i->storeNodeId].row;
+      }
+      fprintf(fp, ", false, %s, %d, %d)) return valueNull();\n", err, line, row);
+    } else if (i->result && i->result->kind == IR_VALUE_TEMP) {
+      fputs(";\n", fp);
+    }
     break;
   }
   case IR_AND: case IR_OR:

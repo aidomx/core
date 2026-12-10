@@ -8,7 +8,7 @@ static long currentTimeMs(void) {
   return (long)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
 
-static RuntimeValue makeAsyncHandle(const char *status, RuntimeValue data, RuntimeValue errVal) {
+RuntimeValue valueAsyncHandle(const char *status, RuntimeValue data, RuntimeValue errVal) {
   struct RuntimeObjectEntry *head = NULL;
   struct RuntimeObjectEntry *tail = NULL;
 
@@ -79,22 +79,28 @@ InterpreterResult interpretAsync(Node *node, int id, AstNode *ast, RuntimeEnv *e
   }
 
   /* Step 1: Call loader with AWAIT → "loading..." */
-  RuntimeValue awaitHandle = makeAsyncHandle("AWAIT", valueNull(), valueNull());
+  RuntimeValue awaitHandle = valueAsyncHandle("AWAIT", valueNull(), valueNull());
   if (ast->async.loaderId >= 0) {
     callLoader(node, ast->async.loaderId, env, error, awaitHandle);
   } else if (ast->async.handler >= 0) {
     callHandler(node, ast->async.handler, env, error, awaitHandle);
   }
 
-  /* Step 2: Record start time, evaluate request */
+  /* Step 2: Record start time, evaluate request. Error runtime (mis.
+   * ReferenceError) yang muncul selama request DITANGKAP menjadi status
+   * ERROR — bukan mematikan program. Snapshot size dipakai untuk
+   * memisahkan error request dari error sebelumnya. */
+  int errBefore = error ? error->size : 0;
   long startTime = currentTimeMs();
   InterpreterResult req = interpretNode(node, ast->async.request, env, error);
   long elapsed = currentTimeMs() - startTime;
+  int errAfter = error ? error->size : 0;
+  bool requestFailed = req.flow == FLOW_ERROR || errAfter > errBefore;
 
   /* Step 3: Check timeout */
   if (timeoutMs > 0 && elapsed >= timeoutMs) {
     RuntimeValue timeoutErr = valueString("Request timed out");
-    RuntimeValue errHandle = makeAsyncHandle("ERROR", valueNull(), timeoutErr);
+    RuntimeValue errHandle = valueAsyncHandle("ERROR", valueNull(), timeoutErr);
     if (ast->async.loaderId >= 0)
       callLoader(node, ast->async.loaderId, env, error, errHandle);
     else if (ast->async.handler >= 0)
@@ -102,9 +108,24 @@ InterpreterResult interpretAsync(Node *node, int id, AstNode *ast, RuntimeEnv *e
     return resultNormal(errHandle);
   }
 
+  /* Request yang sudah menghasilkan handle (mis. `async boom()` dengan
+   * boom fungsi promise) diteruskan apa adanya — jangan dibungkus dua
+   * kali, agar status ERROR dan datanya tidak hilang. */
+  RuntimeValue reqStatus;
+  bool alreadyHandle = !requestFailed && req.value.type == VALUE_OBJECT &&
+                       valueObjectGet(req.value, "status", &reqStatus) &&
+                       reqStatus.type == VALUE_STRING;
+  if (alreadyHandle) {
+    if (ast->async.loaderId >= 0)
+      callLoader(node, ast->async.loaderId, env, error, req.value);
+    else if (ast->async.handler >= 0)
+      callHandler(node, ast->async.handler, env, error, req.value);
+    return resultNormal(req.value);
+  }
+
   /* Step 4: Call loader with SUCCESS or ERROR */
-  if (req.flow != FLOW_ERROR) {
-    RuntimeValue handle = makeAsyncHandle("SUCCESS", req.value, valueNull());
+  if (!requestFailed) {
+    RuntimeValue handle = valueAsyncHandle("SUCCESS", req.value, valueNull());
     if (ast->async.loaderId >= 0) {
       callLoader(node, ast->async.loaderId, env, error, handle);
     } else if (ast->async.handler >= 0) {
@@ -113,7 +134,15 @@ InterpreterResult interpretAsync(Node *node, int id, AstNode *ast, RuntimeEnv *e
     return resultNormal(handle);
   }
 
-  RuntimeValue errHandle = makeAsyncHandle("ERROR", valueNull(), req.value);
+  RuntimeValue errVal = req.value;
+  if (errAfter > errBefore) {
+    /* Ambil pesan error pertama dari request, lalu rollback error list
+     * agar tidak ikut dicetak/dianggap fatal di akhir program. */
+    const char *msg = error->info[errBefore].message;
+    errVal = valueString(msg ? msg : "Request failed");
+    error->size = errBefore;
+  }
+  RuntimeValue errHandle = valueAsyncHandle("ERROR", valueNull(), errVal);
   if (ast->async.loaderId >= 0)
     callLoader(node, ast->async.loaderId, env, error, errHandle);
   else if (ast->async.handler >= 0)

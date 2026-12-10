@@ -460,7 +460,9 @@ InterpreterResult interpretCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
     }
   }
 
+  int bodyErrBefore = error ? error->size : 0;
   InterpreterResult result = interpretNode(function->node, function->body, local, error);
+  int bodyErrAfter = error ? error->size : 0;
   if (result.flow == FLOW_RETURN) {
     /* Nama fungsi untuk pesan error kontrak return-type. */
     const char *fname = NULL;
@@ -470,11 +472,16 @@ InterpreterResult interpretCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
       else if (nn->type == NODE_LITERAL_ID) fname = nn->string.value;
     }
     /* void function: hasil call tak boleh dipakai sebagai value —
-     * `x = voidFn()` error; panggilan statement biasa aman. */
+     * `x = voidFn()` error; panggilan statement biasa aman.
+     * `: promise` = fungsi async: hasil body dibungkus handle
+     * `{status, data, error}` dan tidak lewat cek tipe `promise`. */
+    bool isPromise = false;
     if (function->returnType >= 0 && function->returnType < node->length) {
       char typeName[256];
       if (formatAstTypeName(function->node, function->returnType, typeName, sizeof(typeName))) {
-        if (!strcmp(typeName, "void")) {
+        if (!strcmp(typeName, "promise")) {
+          isPromise = true;
+        } else if (!strcmp(typeName, "void")) {
           if (result.value.type != VALUE_NULL) {
             /* void: hasil call tak boleh dipakai sebagai value —
              * `x = voidFn()` error; panggilan statement biasa aman. */
@@ -499,7 +506,33 @@ InterpreterResult interpretCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
         }
       }
     }
+    if (isPromise) {
+      /* Error runtime selama body = status ERROR, bukan fatal. */
+      if (bodyErrAfter > bodyErrBefore) {
+        const char *msg = error->info[bodyErrBefore].message;
+        error->size = bodyErrBefore;
+        return resultNormal(valueAsyncHandle("ERROR", valueNull(),
+                                             valueString(msg ? msg : "Request failed")));
+      }
+      return resultNormal(valueAsyncHandle("SUCCESS", result.value, valueNull()));
+    }
     return resultNormal(result.value);
+  }
+  /* Fall-through tanpa `return`: fungsi `: promise` tetap menghasilkan
+   * handle SUCCESS (data null), sejajar jalur IR. */
+  if (result.flow == FLOW_NORMAL && function->returnType >= 0 &&
+      function->returnType < node->length) {
+    char typeName[256];
+    if (formatAstTypeName(function->node, function->returnType, typeName, sizeof(typeName)) &&
+        !strcmp(typeName, "promise")) {
+      if (bodyErrAfter > bodyErrBefore) {
+        const char *msg = error->info[bodyErrBefore].message;
+        error->size = bodyErrBefore;
+        return resultNormal(valueAsyncHandle("ERROR", valueNull(),
+                                             valueString(msg ? msg : "Request failed")));
+      }
+      return resultNormal(valueAsyncHandle("SUCCESS", result.value, valueNull()));
+    }
   }
   return result;
 }
@@ -540,10 +573,27 @@ InterpreterResult interpretCallValue(RuntimeValue fn, RuntimeValue *args, int ar
       }
     }
 
+    int errBefore = error ? error->size : 0;
     InterpreterResult result =
         interpretNode(function->node, function->body, local, error);
-    if (result.flow == FLOW_RETURN) return resultNormal(result.value);
-    return result;
+    int errAfter = error ? error->size : 0;
+    RuntimeValue out = result.flow == FLOW_RETURN ? result.value : valueNull();
+    if (result.flow != FLOW_RETURN && result.flow == FLOW_ERROR) return result;
+    /* `: promise` — bungkus hasil (termasuk fall-through) jadi handle. */
+    if (function->returnType >= 0 && function->returnType < function->node->length) {
+      char typeName[256];
+      if (formatAstTypeName(function->node, function->returnType, typeName, sizeof(typeName)) &&
+          !strcmp(typeName, "promise")) {
+        if (errAfter > errBefore) {
+          const char *msg = error->info[errBefore].message;
+          error->size = errBefore;
+          return resultNormal(valueAsyncHandle("ERROR", valueNull(),
+                                               valueString(msg ? msg : "Request failed")));
+        }
+        return resultNormal(valueAsyncHandle("SUCCESS", out, valueNull()));
+      }
+    }
+    return resultNormal(out);
   }
 
   if (error) {

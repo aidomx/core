@@ -352,8 +352,13 @@ int createAsync(Node *root, int request, int handler, int timeout, int loaderId,
 }
 
 int createAwait(Node *root, int expression) {
+  return createAwaitOptions(root, expression, -1, -1);
+}
+
+int createAwaitOptions(Node *root, int expression, int loader, int timeout) {
   if (!root || expression < 0) return -1;
-  AstNode node = {.type = NODE_AWAIT, .await = {.expression = expression}};
+  AstNode node = {.type = NODE_AWAIT,
+                  .await = {.expression = expression, .loader = loader, .timeout = timeout}};
   return createAst(root, node);
 }
 

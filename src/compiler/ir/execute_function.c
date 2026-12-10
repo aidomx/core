@@ -9,6 +9,36 @@
  *   execute.c           — entry point modul
  */
 
+/* Tulis hasil operasi biner ke result. Untuk instruksi hasil fusi
+ * optimize.c (checkedStore), target non-temp tetap lewat jalur store
+ * penuh: cek const + ConstError di node assignment asal. */
+static bool writeBinaryResult(IRMachine *frame, IRInstruction *i, RuntimeValue value) {
+  if (!i->result) return true;
+  if (!i->checkedStore) {
+    machineSetFast(frame, i->result, value);
+    return true;
+  }
+  if (machineStoreCheckedFast(frame, i->result, value)) return true;
+  if (frame->error) {
+    const char *name = i->result->data.name;
+    static char message[256];
+    snprintf(message, sizeof(message), "cannot reassign const variable '%s'",
+             name ? name : "?");
+    int line = 0, row = 0;
+    if (i->storeNodeId >= 0 && i->storeNodeId < frame->astRef->length) {
+      line = frame->astRef->ast[i->storeNodeId].line;
+      row = frame->astRef->ast[i->storeNodeId].row;
+    }
+    addError(frame->error, (ErrorInfo){.code = "ConstError",
+                                       .message = message,
+                                       .line = line,
+                                       .row = row,
+                                       .type = ERR_TYPE_MISMATCH});
+  }
+  machineHalt(frame);
+  return false;
+}
+
 /* Eksekusi satu IRFunction: frame env baru, param di-bind by name,
  * lalu jalan blok demi blok mengikuti terminator. */
 RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int argc) {
@@ -139,20 +169,23 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
          * tanpa konversi double + floor. Jalur lambat (decimal/
          * campuran/concat) jatuh ke evalBinary. */
         if (i->result) {
+          RuntimeValue out;
           long long ln, rn;
           if (machineGetNumberFast(&frame, i->data.binary.left, &ln) &&
               machineGetNumberFast(&frame, i->data.binary.right, &rn)) {
-            machineSetFast(&frame, i->result,
-                           i->op == IR_ADD ? valueNumber(ln + rn) : valueBoolean(ln < rn));
+            out = i->op == IR_ADD ? valueNumber(ln + rn) : valueBoolean(ln < rn);
           } else {
             RuntimeValue l = machineGetFast(&frame, i->data.binary.left);
             RuntimeValue r = machineGetFast(&frame, i->data.binary.right);
             if (l.type == VALUE_NUMBER && r.type == VALUE_NUMBER)
-              machineSetFast(&frame, i->result,
-                             i->op == IR_ADD ? valueNumber(l.as.number + r.as.number)
-                                             : valueBoolean(l.as.number < r.as.number));
+              out = i->op == IR_ADD ? valueNumber(l.as.number + r.as.number)
+                                    : valueBoolean(l.as.number < r.as.number);
             else
-              machineSetFast(&frame, i->result, evalBinaryValue(i->op, l, r));
+              out = evalBinaryValue(i->op, l, r);
+          }
+          if (!writeBinaryResult(&frame, i, out)) {
+            machineFree(&frame);
+            return valueNull();
           }
         }
         break;
@@ -165,10 +198,14 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
       case IR_LE:
       case IR_GT:
       case IR_GE:
-        if (i->result)
-          machineSetFast(&frame, i->result,
-                     evalBinaryValue(i->op, machineGetFast(&frame, i->data.binary.left),
-                                     machineGetFast(&frame, i->data.binary.right)));
+        if (i->result) {
+          RuntimeValue out = evalBinaryValue(i->op, machineGetFast(&frame, i->data.binary.left),
+                                             machineGetFast(&frame, i->data.binary.right));
+          if (!writeBinaryResult(&frame, i, out)) {
+            machineFree(&frame);
+            return valueNull();
+          }
+        }
         break;
       case IR_NEG: {
         RuntimeValue v = machineGetFast(&frame, i->data.unary.value);
@@ -568,6 +605,11 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
         }
 
         machineFree(&frame);
+        /* `: promise` — hasil fungsi async dibungkus handle, sejajar
+         * jalur interpreter (promise eager). */
+        if (fn->return_type && fn->return_type->name &&
+            !strcmp(fn->return_type->name, "promise"))
+          return valueAsyncHandle("SUCCESS", ret, valueNull());
         return ret;
       }
       case IR_JUMP:
@@ -589,5 +631,8 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
   }
 
   machineFree(&frame);
+  if (fn->return_type && fn->return_type->name &&
+      !strcmp(fn->return_type->name, "promise"))
+    return valueAsyncHandle("SUCCESS", valueNull(), valueNull());
   return valueNull();
 }

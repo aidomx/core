@@ -310,7 +310,8 @@ void buildReturn(IRBuilder *b, Node *node, const AstNode *a) {
    * non-null = TypeError). Return sintetis fall-through (buildFunctionDecl)
    * tidak lewat sini — sejajar interpreter yang tak mengecek fall-out. */
   if (b->function && b->function->return_type && b->function->return_type->name &&
-      strcmp(b->function->return_type->name, "void") != 0)
+      strcmp(b->function->return_type->name, "void") != 0 &&
+      strcmp(b->function->return_type->name, "promise") != 0)
     irEmit(b->block, irCheckFunctionAt(value, b->function->return_type->name,
                                        a->asReturn.expression, b->function->name));
   irEmit(b->block, irReturn(value));

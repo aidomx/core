@@ -96,6 +96,12 @@ int grammarParseStatementBody(Request *r, int a, int b, int limit, int *pos) {
 
   if (t->data[a].type == KEYWORD) {
     int id;
+    /* `async f() { ... }` = deklarasi fungsi promise. Dicek lebih dulu:
+     * grammarParseFunction mengenali keyword async, sedangkan ekspresi
+     * async (`async db.getUser()`) tidak punya nama+()` langsung. */
+    if (t->data[a].value && !strcmp(t->data[a].value, "async"))
+      if ((id = grammarParseFunction(r, a, b, limit, pos)) != GRAMMAR_NO_MATCH) return id;
+
     /* async is an expression grammar, but at statement level it must stay
      * a standalone Async node rather than falling through expression-statement
      * wrapping (which currently creates a Return node). */
