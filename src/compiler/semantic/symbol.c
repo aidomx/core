@@ -178,7 +178,10 @@ void semUnsetLocal(RuntimeEnv *env, const char *name) {
   if (!env || !name) return;
   const char *canon = semIntern(name);
   RuntimeBinding *b = canon ? semFindLocalCanon(env, canon, semPtrHash(canon)) : NULL;
-  if (b) b->dead = true;
+  if (b && !b->dead) {
+    b->dead = true;
+    env->version++; /* struktur lookup berubah — cache binding IR basi */
+  }
 }
 
 void semMarkPub(RuntimeEnv *env, const char *name) {
@@ -216,6 +219,7 @@ bool semDeclare(RuntimeEnv *env, const char *name, const char *type) {
   b->next = env->bindings;
   env->bindings = b;
   envHashInsert(env, b);
+  env->version++; /* binding baru — cache binding IR di env ini basi */
   env->isRepl = false;
   return true;
 }

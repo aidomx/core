@@ -44,18 +44,18 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
      * per-instruksi). Cabang halt di handler tetap break keluar; satu
      * instruksi sisa setelah fatal tidak mengubah hasil (nilai sudah
      * error dan mesin langsung bailing out). */
-    if (machineHalted(&frame)) break;
+    if (machineHaltedFast(&frame)) break;
     IRBlock *next = NULL;
 
     for (IRInstruction *i = block->first; i; i = i->next) {
       /* Halt fatal (TypeError/MemoryError/ConstError dari call/sebelumnya)
        * menghentikan sisa instruksi blok — tanpa ini nilai hasil call yang
        * gagal kontrak tetap mengalir ke instruksi berikutnya. */
-      if (machineHalted(&frame)) break;
+      if (machineHaltedFast(&frame)) break;
       switch (i->op) {
       case IR_CONST:
       case IR_LOAD:
-        if (i->result) machineSet(&frame, i->result, machineGet(&frame, i->data.unary.value));
+        if (i->result) machineSetFast(&frame, i->result, machineGetFast(&frame, i->data.unary.value));
         break;
       case IR_STORE:
         if (i->data.store.target && i->data.store.target->kind == IR_VALUE_FUNCTION) {
@@ -83,7 +83,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
             rf->body = an->function.body;
             rf->returnType = an->function.returnType;
             rf->closure = frame.env;
-            machineSet(&frame, i->data.store.target, valueFunction(rf));
+            machineSetFast(&frame, i->data.store.target, valueFunction(rf));
             break;
           }
           break;
@@ -97,7 +97,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
           IRValue *target = i->data.store.target;
           const char *name = (target && target->kind != IR_VALUE_TEMP) ? target->data.name : NULL;
           const char *canon = (target && target->kind != IR_VALUE_TEMP) ? target->canon : NULL;
-          RuntimeValue value = machineGet(&frame, i->data.store.value);
+          RuntimeValue value = machineGetFast(&frame, i->data.store.value);
           bool writeOk;
           if (i->data.store.isConst) {
             if (canon)
@@ -106,16 +106,11 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
               semSetConst(frame.env, name, value);
             writeOk = true;
           } else {
-            /* semIsConst = semFind penuh tiap store; jalur canon
-             * melompati intern + hash string (loop panas). Cek pada
-             * frame env (bukan env caller) agar const parameter/local
-             * di fungsi ini ikut terkunci. */
-            writeOk = !(name && (canon ? semIsConstCanon(frame.env, canon, target->nameHash)
-                                       : semIsConst(frame.env, name)));
+            /* Cek const + tulis dalam satu lookup (cache binding frame);
+             * jalur lambat tetap semIsConst penuh. */
+            writeOk = machineStoreCheckedFast(&frame, target, value);
           }
-          if (writeOk) {
-            machineSet(&frame, target, value);
-          } else {
+          if (!writeOk) {
             if (frame.error) {
               static char message[256];
               snprintf(message, sizeof(message), "cannot reassign const variable '%s'",
@@ -140,17 +135,25 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
       case IR_ADD:
       case IR_LT:
         /* Fast path integer (loop panas): dua operand number dihitung
-         * langsung di domain integer — tanpa konversi double + floor.
-         * Jalur lambat (decimal/campuran/concat) jatuh ke evalBinary. */
+         * langsung di domain integer — tanpa salin RuntimeValue dan
+         * tanpa konversi double + floor. Jalur lambat (decimal/
+         * campuran/concat) jatuh ke evalBinary. */
         if (i->result) {
-          RuntimeValue l = machineGet(&frame, i->data.binary.left);
-          RuntimeValue r = machineGet(&frame, i->data.binary.right);
-          if (l.type == VALUE_NUMBER && r.type == VALUE_NUMBER)
-            machineSet(&frame, i->result,
-                       i->op == IR_ADD ? valueNumber(l.as.number + r.as.number)
-                                       : valueBoolean(l.as.number < r.as.number));
-          else
-            machineSet(&frame, i->result, evalBinaryValue(i->op, l, r));
+          long long ln, rn;
+          if (machineGetNumberFast(&frame, i->data.binary.left, &ln) &&
+              machineGetNumberFast(&frame, i->data.binary.right, &rn)) {
+            machineSetFast(&frame, i->result,
+                           i->op == IR_ADD ? valueNumber(ln + rn) : valueBoolean(ln < rn));
+          } else {
+            RuntimeValue l = machineGetFast(&frame, i->data.binary.left);
+            RuntimeValue r = machineGetFast(&frame, i->data.binary.right);
+            if (l.type == VALUE_NUMBER && r.type == VALUE_NUMBER)
+              machineSetFast(&frame, i->result,
+                             i->op == IR_ADD ? valueNumber(l.as.number + r.as.number)
+                                             : valueBoolean(l.as.number < r.as.number));
+            else
+              machineSetFast(&frame, i->result, evalBinaryValue(i->op, l, r));
+          }
         }
         break;
       case IR_SUB:
@@ -163,26 +166,26 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
       case IR_GT:
       case IR_GE:
         if (i->result)
-          machineSet(&frame, i->result,
-                     evalBinaryValue(i->op, machineGet(&frame, i->data.binary.left),
-                                     machineGet(&frame, i->data.binary.right)));
+          machineSetFast(&frame, i->result,
+                     evalBinaryValue(i->op, machineGetFast(&frame, i->data.binary.left),
+                                     machineGetFast(&frame, i->data.binary.right)));
         break;
       case IR_NEG: {
-        RuntimeValue v = machineGet(&frame, i->data.unary.value);
+        RuntimeValue v = machineGetFast(&frame, i->data.unary.value);
         if (v.type == VALUE_NUMBER)
           v = valueNumber(-v.as.number);
         else if (v.type == VALUE_DECIMAL)
           v = valueDecimal(-v.as.decimal);
-        if (i->result) machineSet(&frame, i->result, v);
+        if (i->result) machineSetFast(&frame, i->result, v);
         break;
       }
       case IR_NOT:
         if (i->result)
-          machineSet(&frame, i->result,
-                     valueBoolean(!valueTruthy(machineGet(&frame, i->data.unary.value))));
+          machineSetFast(&frame, i->result,
+                     valueBoolean(!valueTruthy(machineGetFast(&frame, i->data.unary.value))));
         break;
       case IR_MEMBER_GET: {
-        RuntimeValue obj = machineGet(&frame, i->data.member_get.object);
+        RuntimeValue obj = machineGetFast(&frame, i->data.member_get.object);
         RuntimeValue out = valueNull();
         const char *key = i->data.member_get.member;
         if (obj.type == VALUE_OBJECT) {
@@ -285,12 +288,12 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
                                             .row = 0,
                                             .type = ERR_TYPE_MISMATCH});
         }
-        if (i->result) machineSet(&frame, i->result, out);
+        if (i->result) machineSetFast(&frame, i->result, out);
         break;
       }
       case IR_MEMBER_SET: {
-        RuntimeValue obj = machineGet(&frame, i->data.member_set.object);
-        RuntimeValue val = machineGet(&frame, i->data.member_set.value);
+        RuntimeValue obj = machineGetFast(&frame, i->data.member_set.object);
+        RuntimeValue val = machineGetFast(&frame, i->data.member_set.value);
         if (obj.type == VALUE_OBJECT) {
           /* Instance new Object() (design/object.txt): strict layout
            * check + two-way sync ke ref via objectMemberWrite. */
@@ -300,7 +303,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
               machineFree(&frame);
               return valueNull();
             }
-            if (i->result) machineSet(&frame, i->result, val);
+            if (i->result) machineSetFast(&frame, i->result, val);
             break;
           }
           /* Enum object bersifat konstanta — tulis member ditolak. */
@@ -356,17 +359,17 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
                                             .row = 0,
                                             .type = ERR_TYPE_MISMATCH});
         }
-        machineSet(&frame, i->data.member_set.object, obj);
+        machineSetFast(&frame, i->data.member_set.object, obj);
         break;
       }
       case IR_STRSLOT_GET: {
         /* Read-through string slot (design/str_memory.txt). */
-        RuntimeValue ptr = machineGet(&frame, i->data.strslot_get.pointer);
+        RuntimeValue ptr = machineGetFast(&frame, i->data.strslot_get.pointer);
         RuntimeValue out = valueNull();
         if (ptr.type == VALUE_PTR && ptr.as.ptr)
           memoryStringSlotRead(ptr.as.ptr, &out, frame.error);
         else out = ptr; /* bukan handle (mis. string biasa) — lewarkan apa adanya */
-        if (i->result) machineSet(&frame, i->result, out);
+        if (i->result) machineSetFast(&frame, i->result, out);
         break;
       }
       case IR_STRSLOT_SET: {
@@ -374,8 +377,8 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
          * tipe (dupl) -> pointer pindah ke slot. Gagal tulis (handle
          * bukan string slot / RHS ptr typed lain) BUKAN error —
          * irStore berikutnya di jalur normal melakukan rebind. */
-        RuntimeValue ptr = machineGet(&frame, i->data.strslot_set.pointer);
-        RuntimeValue val = machineGet(&frame, i->data.strslot_set.value);
+        RuntimeValue ptr = machineGetFast(&frame, i->data.strslot_set.pointer);
+        RuntimeValue val = machineGetFast(&frame, i->data.strslot_set.value);
         if (ptr.type == VALUE_PTR && ptr.as.ptr)
           memoryStringSlotWrite("", ptr.as.ptr, val, frame.error);
         break;
@@ -390,7 +393,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
           absent = !semGet(frame.env, t->data.name, &probe);
         }
         if (i->result)
-          machineSet(&frame, i->result, valueBoolean(absent));
+          machineSetFast(&frame, i->result, valueBoolean(absent));
         break;
       }
       case IR_UNBIND: {
@@ -400,7 +403,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
         IRValue *t = i->data.unbind.target;
         bool doUnbind = true;
         if (i->data.unbind.condition)
-          doUnbind = machineTruthy(&frame, i->data.unbind.condition);
+          doUnbind = machineTruthyFast(&frame, i->data.unbind.condition);
         if (doUnbind && t && t->data.name)
           semUnsetLocal(frame.env, t->data.name);
         break;
@@ -413,8 +416,8 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
         break;
       }
       case IR_INDEX_GET: {
-        RuntimeValue arr = machineGet(&frame, i->data.index_get.array);
-        RuntimeValue idx = machineGet(&frame, i->data.index_get.index);
+        RuntimeValue arr = machineGetFast(&frame, i->data.index_get.array);
+        RuntimeValue idx = machineGetFast(&frame, i->data.index_get.index);
         RuntimeValue out = valueNull();
         if (arr.type == VALUE_ARRAY && idx.type == VALUE_NUMBER) {
           int n = (int)idx.as.number;
@@ -428,13 +431,13 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
           out = memoryPtrGet(arr, idx, frame.error, &fatal);
           if (fatal) machineHalt(&frame);
         }
-        if (i->result) machineSet(&frame, i->result, out);
+        if (i->result) machineSetFast(&frame, i->result, out);
         break;
       }
       case IR_INDEX_SET: {
-        RuntimeValue arr = machineGet(&frame, i->data.index_set.array);
-        RuntimeValue idx = machineGet(&frame, i->data.index_set.index);
-        RuntimeValue val = machineGet(&frame, i->data.index_set.value);
+        RuntimeValue arr = machineGetFast(&frame, i->data.index_set.array);
+        RuntimeValue idx = machineGetFast(&frame, i->data.index_set.index);
+        RuntimeValue val = machineGetFast(&frame, i->data.index_set.value);
         if (arr.type == VALUE_PTR) {
           /* Handle new T() — tulis elemen via registry v2 (memory.c). */
           bool fatal = false;
@@ -461,7 +464,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
               arr.as.array.length = newLen;
             }
           }
-          machineSet(&frame, i->data.index_set.array, arr);
+          machineSetFast(&frame, i->data.index_set.array, arr);
         }
         break;
       }
@@ -472,7 +475,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
         if (i->data.alloc.type && i->data.alloc.type->kind == IR_TYPE_ARRAY) {
           int n = 0;
           if (i->data.alloc.count) {
-            RuntimeValue c = machineGet(&frame, i->data.alloc.count);
+            RuntimeValue c = machineGetFast(&frame, i->data.alloc.count);
             if (c.type == VALUE_NUMBER) n = (int)c.as.number;
           }
           v.type = VALUE_ARRAY;
@@ -483,12 +486,12 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
         } else if (i->data.alloc.type && i->data.alloc.type->kind == IR_TYPE_OBJECT) {
           v = valueObject(NULL);
         }
-        if (i->result) machineSet(&frame, i->result, v);
+        if (i->result) machineSetFast(&frame, i->result, v);
         break;
       }
       case IR_CALL:
         if (i->result)
-          machineSet(&frame, i->result,
+          machineSetFast(&frame, i->result,
                      execCall(&frame, i->data.call.callee, i->data.call.args, i->data.call.count));
         else
           execCall(&frame, i->data.call.callee, i->data.call.args, i->data.call.count);
@@ -499,7 +502,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
          * Payload call.count = AST node id. */
         InterpreterResult r =
             interpretNode(m->astRef, (int)i->data.call.count, frame.env, m->error);
-        if (i->result) machineSet(&frame, i->result, r.value);
+        if (i->result) machineSetFast(&frame, i->result, r.value);
         /* FLOW_ERROR (type check gagal) menghentikan fungsi ini. */
         if (r.flow == FLOW_ERROR) {
           machineHalt(&frame);
@@ -514,7 +517,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
          * Handle VALUE_PTR: view type check via registry v3 (gcregtype)
          * — scalar check tidak berlaku.
          * Lokasi error: node value sisi kanan (presisi baris:kolom). */
-        RuntimeValue v = machineGet(&frame, i->data.check.value);
+        RuntimeValue v = machineGetFast(&frame, i->data.check.value);
         if (i->data.check.nodeId >= 0 && i->data.check.nodeId < m->astRef->length) {
           AstNode *vn = &m->astRef->ast[i->data.check.nodeId];
           setRuntimeErrorLocation(vn->line, vn->row);
@@ -546,7 +549,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
         break;
       }
       case IR_RETURN: {
-        RuntimeValue ret = machineGet(&frame, i->data.return_value.value);
+        RuntimeValue ret = machineGetFast(&frame, i->data.return_value.value);
         /* void enforcement (sejajar interpretCall interpreter):
          * `foo(): void { return v }` dengan v non-null = TypeError fatal. */
         if (fn->return_type && fn->return_type->name && !strcmp(fn->return_type->name, "void") &&
@@ -571,7 +574,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
         next = i->data.jump.target;
         break;
       case IR_BRANCH:
-        next = machineTruthy(&frame, i->data.branch.condition) ? i->data.branch.then_block
+        next = machineTruthyFast(&frame, i->data.branch.condition) ? i->data.branch.then_block
                                                                : i->data.branch.else_block;
         break;
       default:

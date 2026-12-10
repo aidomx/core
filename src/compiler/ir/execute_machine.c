@@ -86,13 +86,27 @@ RuntimeValue machineGet(IRMachine *m, IRValue *v) {
   case IR_VALUE_LOCAL:
   case IR_VALUE_GLOBAL: {
     if (v->data.name) {
-      RuntimeValue out;
-      /* canon = nama ter-intern yang di-cache di IRValue — lookup loop
-       * panas tanpa intern + hash string per iterasi. */
       if (v->canon) {
-        if (semGetCanon(m->env, v->canon, v->nameHash, &out)) return out;
-      } else if (semGet(m->env, v->data.name, &out)) {
-        return out;
+        RuntimeEnv *env = m->env;
+        IRBindCacheEntry *e =
+            &m->bindCache[(unsigned)(v->nameHash >> 2) & (IR_BIND_CACHE_SIZE - 1)];
+        if (e->canon == v->canon && e->version == env->version) {
+          if (!e->binding->dead) return e->binding->value;
+        } else {
+          RuntimeBinding *b = semFindLocalCanon(env, v->canon, v->nameHash);
+          if (b) {
+            e->canon = v->canon;
+            e->binding = b;
+            e->version = env->version;
+            if (!b->dead) return b->value;
+          }
+        }
+        /* Bukan lokal frame (atau dead): lookup penuh seperti semula. */
+        RuntimeValue out;
+        if (semGetCanon(env, v->canon, v->nameHash, &out)) return out;
+      } else {
+        RuntimeValue out;
+        if (semGet(m->env, v->data.name, &out)) return out;
       }
     }
     return valueNull();
@@ -118,15 +132,62 @@ void machineSet(IRMachine *m, IRValue *v, RuntimeValue value) {
   }
 
   if (v->data.name) {
-    if (v->canon)
-      semSetCanon(m->env, v->canon, v->nameHash, value);
-    else
+    if (v->canon) {
+      RuntimeEnv *env = m->env;
+      IRBindCacheEntry *e =
+          &m->bindCache[(unsigned)(v->nameHash >> 2) & (IR_BIND_CACHE_SIZE - 1)];
+      if (e->canon == v->canon && e->version == env->version) {
+        e->binding->value = value;
+        e->binding->dead = false;
+        return;
+      }
+      semSetCanon(env, v->canon, v->nameHash, value);
+      RuntimeBinding *b = semFindLocalCanon(env, v->canon, v->nameHash);
+      if (b) {
+        e->canon = v->canon;
+        e->binding = b;
+        e->version = env->version;
+      }
+    } else {
       semSet(m->env, v->data.name, value);
+    }
   }
 }
 
 bool machineTruthy(IRMachine *m, IRValue *v) {
   return valueTruthy(machineGet(m, v));
+}
+
+/* Store non-const: cek const + tulis dengan satu lookup bila target ada
+ * di cache binding frame. Jalur lambat tetap semIsConst + semSet. */
+bool machineStoreChecked(IRMachine *m, IRValue *v, RuntimeValue value) {
+  if (!v) return false;
+  if (v->kind == IR_VALUE_TEMP) {
+    machineSetFast(m, v, value);
+    return true;
+  }
+  if (!v->data.name) {
+    machineSet(m, v, value);
+    return true;
+  }
+
+  RuntimeEnv *env = m->env;
+  if (v->canon) {
+    IRBindCacheEntry *e =
+        &m->bindCache[(unsigned)(v->nameHash >> 2) & (IR_BIND_CACHE_SIZE - 1)];
+    if (e->canon == v->canon && e->version == env->version) {
+      if (e->binding->isConst) return false;
+      e->binding->value = value;
+      e->binding->dead = false;
+      return true;
+    }
+    if (semIsConstCanon(env, v->canon, v->nameHash)) return false;
+  } else if (semIsConst(env, v->data.name)) {
+    return false;
+  }
+
+  machineSet(m, v, value);
+  return true;
 }
 
 /* number 64-bit: number op number tetap number (integer, range 64) —
