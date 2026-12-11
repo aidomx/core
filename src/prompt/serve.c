@@ -93,8 +93,10 @@ static long serveMtimeNsec(const struct stat *st) {
 }
 
 /* Hot watch berbasis hash snapshot: direktori dipindai rekursif untuk
- * file .rp/.rpx, file eksplisit dihitung langsung. Perubahan/hilang/rename
- * file mengubah hash, jadi tidak perlu melacak tiap path satu per satu. */
+ * SEMUA file non-hidden (bukan hanya .rp/.rpx) — dokumentasi markdown,
+ * CSS, gambar, dan aset lain juga memicu reload. File eksplisit dihitung
+ * langsung. Perubahan/hilang/rename file mengubah hash, jadi tidak perlu
+ * melacak tiap path satu per satu. */
 typedef struct ServeHotWatch {
   uint64_t hash;
   int files;
@@ -117,10 +119,15 @@ static uint64_t serveHashNumber(uint64_t h, long long n) {
   return h;
 }
 
-static bool serveEndsWithRp(const char *name) {
-  const char *dot = strrchr(name, '.');
-  if (!dot) return false;
-  return !strcmp(dot, ".rp") || !strcmp(dot, ".rpx");
+/* File yang ikut hot watch. Selain .rp/.rpx, aset (markdown, CSS, gambar,
+ * JSON, font, …) juga dihitung: `res/*.md` yang diedit harus mengubah
+ * snapshot walau bukan source Rupa. Hidden file dan backup editor (~)
+ * dilewati agar .git/swap tidak memicu reload palsu. */
+static bool serveWatchFile(const char *name) {
+  if (!name || !name[0] || name[0] == '.') return false;
+  size_t len = strlen(name);
+  if (name[len - 1] == '~') return false;
+  return true;
 }
 
 static void serveHashFile(uint64_t *h, int *files, const char *path,
@@ -142,13 +149,15 @@ static void serveScanPath(uint64_t *h, int *files, const char *path) {
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
       if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+      /* Hidden dir/file (.git, .DS_Store, swap) tidak memicu reload. */
+      if (entry->d_name[0] == '.') continue;
       char full[PATH_MAX];
       snprintf(full, sizeof(full), "%s/%s", path, entry->d_name);
       struct stat child;
       if (stat(full, &child) != 0) continue;
       if (S_ISDIR(child.st_mode))
         serveScanPath(h, files, full);
-      else if (S_ISREG(child.st_mode) && serveEndsWithRp(entry->d_name))
+      else if (S_ISREG(child.st_mode) && serveWatchFile(entry->d_name))
         serveHashFile(h, files, full, &child);
     }
     closedir(dir);
