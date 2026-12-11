@@ -230,7 +230,12 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
   {
     if (module_path[0] == '/') {
       char *abs_resolved = resolveAbsModulePath(module_path);
-      module_source_path = gcstrdup(abs_resolved ? abs_resolved : module_path);
+      /* Path sumber aktif harus stabil selama modul dieksekusi. Memakai
+       * GC (gcstrdup/gcreg) berbahaya: gcMaybeCollect hanya menandai
+       * root dari stack, sehingga string ini bisa dibebaskan saat modul
+       * lain mengalokasi — import relatif berikutnya lalu mendapat
+       * source_dir sampah. Pakai malloc biasa + free setelah selesai. */
+      module_source_path = strdup(abs_resolved ? abs_resolved : module_path);
       free(abs_resolved);
       g_source_file_path = module_source_path;
     } else {
@@ -247,8 +252,9 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
       }
       free(src_dir);
       if (mod_full) {
+        /* mod_full sudah malloc — jangan didaftarkan ke GC (lihat
+         * komentar jalur absolut); umurnya dikelola free() di bawah. */
         module_source_path = mod_full;
-        gcreg(module_source_path);
         g_source_file_path = module_source_path;
       }
     }
@@ -311,6 +317,8 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
             moduleAttachPackageMeta(canonical, &leaf_val);
             moduleCachePut(gcstrdup(canonical), leaf_val);
             g_source_file_path = prev_path;
+            free(module_source_path);
+            module_source_path = NULL;
             modulePopLoading(); /* lepas frame leaf sebelum muat index */
             RuntimeValue parent_result = loadModuleFileError(idx, require_export, error);
             free(idx);
@@ -335,6 +343,8 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
                                   .type = ERR});
     }
     g_source_file_path = prev_path;
+    free(module_source_path);
+    module_source_path = NULL;
     modulePopLoading(); /* membebaskan canonical — pesan sudah disalin */
     return valueNull();
   }
@@ -353,6 +363,8 @@ RuntimeValue loadModuleFileError(const char *module_path, bool require_export, E
   }
 
   g_source_file_path = prev_path;
+  free(module_source_path);
+  module_source_path = NULL;
 
   /* Namespace file-level (design namespace): bungkus surface dalam satu
    * object bernama namespace — `import user from ./b` lalu `user.x`.
