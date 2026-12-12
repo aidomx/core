@@ -428,6 +428,7 @@ int run(const char *paths[], int length) {
   clearStateContext(state->context);
   state->size = 0;
   analyzerReset();
+  eventRegistryReset();
 
   Buffer *buffer = state->buffer;
 
@@ -712,6 +713,7 @@ void execute(const char *code) {
   clearStateContext(state->context);
   state->size = 0;
   analyzerReset();
+  eventRegistryReset();
 
   Buffer *buffer = state->buffer;
   size_t len = strlen(code);

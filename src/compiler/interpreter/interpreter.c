@@ -53,6 +53,7 @@ void interpreter(Node *node, Error *error) {
   if (!node || node->length <= 0) return;
 
   analyzerReset(); /* registry struct per-file, tidak bocor lintas program */
+  eventRegistryReset(); /* handler marker @event:target milik program ini */
   RuntimeEnv *env = semCreateEnv(NULL);
   if (!env) return;
 

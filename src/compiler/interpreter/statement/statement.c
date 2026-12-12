@@ -31,6 +31,47 @@ static const char *typeOf(Node *n, int id) {
   return formatType(n, id, typeName, sizeof(typeName)) ? typeName : NULL;
 }
 
+/* Nama marker (`@onclick:abc` disimpan sebagai satu literal id). */
+static const char *markerName(Node *n, int id) {
+  if (!n || id < 0 || id >= n->length) return NULL;
+  AstNode *a = &n->ast[id];
+  if (a->type == NODE_IDENTIFIER) return a->identifier.name;
+  if (a->type == NODE_LITERAL_ID) return a->string.value;
+  return NULL;
+}
+
+/* Marker `@event:target` di top-level mendeklarasikan handler event untuk
+ * marker view. Function yang di-wrap tetap dideklarasikan seperti biasa,
+ * lalu handler dicatat ke registry event; `rupa.dom` yang mencocokkan
+ * target dengan id elemen (`id="@target"`). */
+static void interpretEventMarker(Node *n, AstNode *a, RuntimeEnv *e, Error *x) {
+  const char *full = markerName(n, a->asClass.name);
+  if (!full) return;
+  const char *colon = strchr(full, ':');
+  if (!colon || !colon[1]) return;
+  if (a->asClass.body < 0 || a->asClass.body >= n->length) return;
+
+  AstNode *inner = &n->ast[a->asClass.body];
+  if (inner->type != NODE_FUNCTION_DECL) return;
+
+  InterpreterResult fn = interpretFunction(n, inner, e, x);
+  if (fn.value.type != VALUE_FUNCTION) return;
+
+  /* `onclick` → event "click"; prefix lain dipakai apa adanya. */
+  const char *event = full;
+  size_t eventLength = (size_t)(colon - full);
+  if (eventLength > 2 && full[0] == 'o' && full[1] == 'n') {
+    event += 2;
+    eventLength -= 2;
+  }
+  char name[64];
+  if (eventLength >= sizeof(name)) eventLength = sizeof(name) - 1;
+  memcpy(name, event, eventLength);
+  name[eventLength] = '\0';
+
+  eventRegistryAdd(colon + 1, name, fn.value);
+}
+
 InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
   if (!n || id < 0 || id >= n->length) return resultNormal(valueNull());
 
@@ -39,6 +80,9 @@ InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
   switch (a->type) {
   case NODE_FUNCTION_DECL:
     return interpretFunction(n, a, e, x);
+  case NODE_MARKER:
+    interpretEventMarker(n, a, e, x);
+    return resultNormal(valueNull());
   case NODE_ASSIGN: {
     const char *k = nameOf(n, a->assign.target);
     /* const guard SEBELUM evaluasi value: assignment biasa pada

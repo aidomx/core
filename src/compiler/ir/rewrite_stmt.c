@@ -393,6 +393,11 @@ IRValue *buildStatementValue(IRBuilder *b, int id) {
      * interpretNode -> statement dispatcher. */
     irEmit(b->block, irInterp(id, nullType()));
     return NULL;
+  case NODE_MARKER:
+    /* Marker `@event:target` mendaftarkan handler event lewat jalur
+     * interpreter (function yang di-wrap tetap dideklarasikan). */
+    irEmit(b->block, irInterp(id, nullType()));
+    return NULL;
   case NODE_MOD:
   case NODE_ASYNC:
   case NODE_AWAIT:

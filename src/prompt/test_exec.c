@@ -100,6 +100,7 @@ void testExec(const char *paths[], int length) {
     testHelperReset();
     setSourceFilePath(paths[i]);
     analyzerReset(); /* registry struct per-file */
+    eventRegistryReset(); /* handler marker @event:target milik file ini */
     RuntimeEnv *env = semCreateEnv(NULL);
     if (!env) {
       printf("FAIL | %s (env alloc failed)\n", paths[i]);

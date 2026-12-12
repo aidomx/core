@@ -220,6 +220,7 @@ static bool serveExecScript(const char *path, ServeApp *app) {
   clearStateContext(state->context);
   state->size = 0;
   analyzerReset();
+  eventRegistryReset();
   moduleCacheReset();
 
   Buffer *buffer = state->buffer;

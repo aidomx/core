@@ -547,6 +547,35 @@ bool valueObjectSet(RuntimeValue *obj, const char *key, RuntimeValue value) {
   return true;
 }
 
+bool valueObjectInitFields(RuntimeValue *obj, const char *const *keys, int n) {
+  if (!obj || obj->type != VALUE_OBJECT || !keys || n <= 0) return false;
+
+  size_t keyBytes = 0;
+  for (int i = 0; i < n; i++)
+    keyBytes += keys[i] ? strlen(keys[i]) + 1 : 1;
+  size_t entriesBytes = sizeof(struct RuntimeObjectEntry) * (size_t)n;
+
+  /* Satu blok = entri berantai + byte key. Key menunjuk ke dalam blok yang
+   * sama (pointer interior dikenali collector), jadi object berfield n
+   * hanya memakan satu alokasi, bukan 2n. */
+  struct RuntimeObjectEntry *block = gccalloc(1, entriesBytes + keyBytes);
+  if (!block) return false;
+
+  char *keyData = (char *)(block + n);
+  for (int i = 0; i < n; i++) {
+    const char *key = keys[i] ? keys[i] : "";
+    size_t len = strlen(key) + 1;
+    memcpy(keyData, key, len);
+    block[i].key = keyData;
+    block[i].value = valueNull();
+    block[i].next = (i + 1 < n) ? &block[i + 1] : NULL;
+    keyData += len;
+  }
+
+  obj->as.object.entries = block;
+  return true;
+}
+
 const char *valueTypeName(ValueType type) {
   switch (type) {
   case VALUE_NULL:

@@ -250,6 +250,7 @@ static bool pageExecute(const char *path, const char *entry, RuntimeValue req,
   clearStateContext(state->context);
   state->size = 0;
   analyzerReset();
+  eventRegistryReset();
 
   Buffer *buffer = state->buffer;
   if (!readfile(path, buffer)) {

@@ -196,6 +196,43 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
       continue;
     }
 
+    /* Operator kata `and` / `or` — ekuivalen `&&` / `||`. Dulu kata ini
+     * jatuh ke processIdentifier sehingga parser berhenti di operand kiri
+     * dan sisa ekspresi (termasuk perbandingan) dibuang diam-diam:
+     * `a == b and c == d` menjadi `a == b`. Hanya di posisi infix (token
+     * sebelumnya operand); di posisi value kata itu tetap identifier,
+     * sehingga `{and: 1}` dan `obj.and` tidak berubah. Cek token sebelumnya
+     * dipakai karena setelah `{`/`,`/`:` expectValue bisa false pada object
+     * literal. */
+    TokenType prevToken = last_token_type(state);
+    bool afterOperand = prevToken == IDENTIFIER || prevToken == LITERAL_ID ||
+                        prevToken == NUMBER || prevToken == DECIMAL ||
+                        prevToken == BOOLEAN || prevToken == STRING ||
+                        prevToken == RPAREN || prevToken == RBLOCK ||
+                        prevToken == RBRACKET || prevToken == RBRACE;
+    if (afterOperand && (isalpha((unsigned char)c) || c == '_')) {
+      int q = p;
+      while (q < end && (isalnum((unsigned char)s[q]) || s[q] == '_'))
+        q++;
+      int len = q - p;
+      const char *wordOp = NULL;
+      TokenType wordType = UNKNOWN;
+      if (len == 3 && !strncmp(s + p, "and", 3)) {
+        wordOp = "&&";
+        wordType = LOGICAL_AND;
+      } else if (len == 2 && !strncmp(s + p, "or", 2)) {
+        wordOp = "||";
+        wordType = LOGICAL_OR;
+      }
+      if (wordOp) {
+        addToken(state->tokens, createDataToken(wordOp, NULL, wordType, state->input->line, p));
+        p = q;
+        expectValue = true;
+        if (singleStatement) statementStarted = true;
+        continue;
+      }
+    }
+
     if (isquote(c)) {
       int next = p;
       if (processString(state, p, end, &next, waiting) < 0) {
