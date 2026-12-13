@@ -141,7 +141,7 @@ int grammarParseExpressionStatement(Request *r, int a, int b, int *pos) {
     while (d < b && grammarIsWhitespace(t, d))
       d++;
     if (d < b && (t->data[d].type == IDENTIFIER || t->data[d].type == LITERAL_ID ||
-                  t->data[d].type == STRING)) {
+                  t->data[d].type == STRING || t->data[d].type == HTML)) {
       int j = d + 1;
       while (j < b && grammarIsWhitespace(t, j))
         j++;

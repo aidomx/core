@@ -12,6 +12,7 @@ static bool isOperand(TokenType type) {
   case DECIMAL:
   case BOOLEAN:
   case STRING:
+  case HTML:
   case RPAREN:
   case RBLOCK:
   case RBRACE:

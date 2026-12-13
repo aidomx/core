@@ -958,6 +958,7 @@ static int goRunFile(const char *path, const GoOptions *opt) {
     return 1;
   }
   setSourceFilePath(path);
+  resetUnsafeHtmlMode();
 
   addToHistory(state);
   addToInput(state);

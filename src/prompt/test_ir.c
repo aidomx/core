@@ -106,6 +106,7 @@ void testIRExec(const char *paths[], int length) {
         continue;
       }
 
+      resetUnsafeHtmlMode();
       addToHistory(state);
       addToInput(state);
       lexer(state);

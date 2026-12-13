@@ -34,7 +34,7 @@ int grammarParsePostfixExpr(Request *r, int a, int b) {
   /* Primary may be an identifier or a string literal:
    * `"a,b".split(",")` is as valid as `s.split(",")`. */
   int current;
-  if (t->data[a].type == STRING) {
+  if (t->data[a].type == STRING || t->data[a].type == HTML) {
     current = createString(r->node, t->data[a].value, NODE_STRING);
   } else if (t->data[a].type == IDENTIFIER || t->data[a].type == LITERAL_ID) {
     current = createId(r->node, t->data[a].value);

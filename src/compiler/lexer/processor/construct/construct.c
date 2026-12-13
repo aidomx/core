@@ -56,6 +56,75 @@ static bool parseComment(Token *t, const char *s, int *p, int end, int line) {
   return false;
 }
 
+/* ===== Pragma @unsafe:html =====
+ *
+ * Diterima tiga ejaan yang setara: @unsafe:html, `unsafe html`, dan
+ * 'unsafe html'. Pragma harus berada sebelum kode: hanya boleh didahului
+ * baris kosong, komentar //, dan baris import. Baris pragma tidak menjadi
+ * token; lexer cukup melewatinya. Mengembalikan offset awal pragma, atau
+ * -1 bila tidak ada. */
+static const char *const kUnsafeHtmlPragma[] = {"@unsafe:html", "`unsafe html`", "'unsafe html'"};
+
+static bool lineTrim(const char *s, int from, int to, int *a, int *b) {
+  while (from < to && (s[from] == ' ' || s[from] == '\t' || s[from] == '\r'))
+    from++;
+  while (to > from && (s[to - 1] == ' ' || s[to - 1] == '\t' || s[to - 1] == '\r'))
+    to--;
+  *a = from;
+  *b = to;
+  return from < to;
+}
+
+static bool isPragmaLine(const char *s, int a, int b) {
+  for (size_t i = 0; i < sizeof(kUnsafeHtmlPragma) / sizeof(kUnsafeHtmlPragma[0]); i++) {
+    size_t len = strlen(kUnsafeHtmlPragma[i]);
+    if ((size_t)(b - a) == len && !strncmp(s + a, kUnsafeHtmlPragma[i], len)) return true;
+  }
+  return false;
+}
+
+/* Cari baris pragma di mana pun (untuk mendeteksi pragma yang salah
+ * tempat, mis. setelah kode). Mengembalikan offset awal baris atau -1. */
+static int findPragmaLine(const char *s, int from, int end) {
+  int pos = from;
+  while (pos < end) {
+    int eol = pos;
+    while (eol < end && s[eol] != '\n')
+      eol++;
+    int a = pos, b = eol;
+    if (lineTrim(s, a, b, &a, &b) && isPragmaLine(s, a, b)) return a;
+    pos = eol < end ? eol + 1 : end;
+  }
+  return -1;
+}
+
+int findUnsafeHtmlPragma(const char *s, int end) {
+  int pos = 0;
+  while (pos < end) {
+    int eol = pos;
+    while (eol < end && s[eol] != '\n')
+      eol++;
+    int a = pos, b = eol;
+    int next = eol < end ? eol + 1 : end;
+    if (!lineTrim(s, a, b, &a, &b)) {
+      pos = next;
+      continue;
+    }
+    if (b - a >= 2 && s[a] == '/' && s[a + 1] == '/') {
+      pos = next;
+      continue;
+    }
+    if (isPragmaLine(s, a, b)) return a;
+    /* Import boleh mendahului pragma. */
+    if (b - a >= 7 && !strncmp(s + a, "import ", 7)) {
+      pos = next;
+      continue;
+    }
+    break;
+  }
+  return -1;
+}
+
 int processConstruct(State *state, int start, int end, bool *waiting) {
   if (!state || !state->input || !state->tokens || !waiting) return -1;
 
@@ -68,6 +137,24 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
   bool expectValue = false;
   bool singleStatement = ctx && ctx->colon > 0;
   bool statementStarted = false;
+
+  /* Pragma hanya dicari dari awal file; hasilnya idempoten saat
+   * processConstruct dipanggil ulang untuk input yang belum lengkap. */
+  int pragmaStart = start == 0 ? findUnsafeHtmlPragma(s, end) : -1;
+  if (pragmaStart < 0 && start == 0) {
+    /* Pragma yang ditulis setelah kode tidak berlaku. Jangan diamkan:
+     * tanpa error, tag HTML berikutnya dibaca sebagai operator dan
+     * statement hilang tanpa jejak. */
+    int stray = findPragmaLine(s, 0, end);
+    if (stray >= 0) {
+      addSourceErrorAt(state->error, "LexerError",
+                       "pragma @unsafe:html must be at the top of the file, before any code",
+                       s, stray, ERR_UNEXPECTED_CHAR);
+      return -1;
+    }
+  }
+  if (pragmaStart >= 0 && state->input->flags) state->input->flags->unsafeHtml = true;
+  bool htmlMode = state->input->flags && state->input->flags->unsafeHtml;
 
   while (p < end) {
     char c = s[p];
@@ -95,6 +182,14 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
        *p points to the next character. Let the main loop handle it
        naturally so NEWLINE tokens are emitted as statement separators. */
     if (parseComment(state->tokens, s, &p, end, state->input->line)) {
+      continue;
+    }
+
+    /* Baris pragma: izinkan HTML mentah untuk file ini, tanpa token. */
+    if (pragmaStart >= 0 && p == pragmaStart) {
+      setUnsafeHtmlMode(true);
+      while (p < end && s[p] != '\n')
+        p++;
       continue;
     }
 
@@ -207,7 +302,7 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
     TokenType prevToken = last_token_type(state);
     bool afterOperand = prevToken == IDENTIFIER || prevToken == LITERAL_ID ||
                         prevToken == NUMBER || prevToken == DECIMAL ||
-                        prevToken == BOOLEAN || prevToken == STRING ||
+                        prevToken == BOOLEAN || prevToken == STRING || prevToken == HTML ||
                         prevToken == RPAREN || prevToken == RBLOCK ||
                         prevToken == RBRACKET || prevToken == RBRACE;
     if (afterOperand && (isalpha((unsigned char)c) || c == '_')) {
@@ -228,6 +323,31 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
         addToken(state->tokens, createDataToken(wordOp, NULL, wordType, state->input->line, p));
         p = q;
         expectValue = true;
+        if (singleStatement) statementStarted = true;
+        continue;
+      }
+    }
+
+    /* Literal HTML mentah: <h1>Hello</h1> → satu token HTML berisi teks
+     * apa adanya (tanpa interpolasi `{...}`). Hanya di file ber-pragma
+     * @unsafe:html, jadi operator `<` biasa tidak berubah arti. Posisi
+     * setelah operand tetap diperlakukan sebagai perbandingan.
+     */
+    if (c == '<' && htmlMode && (isalpha((unsigned char)s[p + 1]) || s[p + 1] == '/' ||
+                                 s[p + 1] == '!')) {
+      bool afterOperandHtml = last_token_type(state) == IDENTIFIER ||
+                              last_token_type(state) == LITERAL_ID ||
+                              last_token_type(state) == NUMBER ||
+                              last_token_type(state) == DECIMAL ||
+                              last_token_type(state) == STRING ||
+                              last_token_type(state) == HTML ||
+                              last_token_type(state) == RPAREN ||
+                              last_token_type(state) == RBLOCK ||
+                              last_token_type(state) == RBRACE;
+      int htmlNext = p;
+      if (!afterOperandHtml && processHtmlLiteral(state, p, end, &htmlNext)) {
+        p = htmlNext;
+        expectValue = false;
         if (singleStatement) statementStarted = true;
         continue;
       }

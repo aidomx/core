@@ -62,6 +62,7 @@ void testRepl(const char *paths[], int length) {
     testHelperInit(sharedEnv);
     testHelperReset();
     setSourceFilePath(paths[i]);
+    resetUnsafeHtmlMode();
     analyzerReset(); /* registry struct per-file */
 
     bool test_failed = false;

@@ -60,6 +60,7 @@ void testExec(const char *paths[], int length) {
     testPrintSource(buffer->value);
     printf("\n");
 
+    resetUnsafeHtmlMode();
     addToHistory(state);
     addToInput(state);
     lexer(state);

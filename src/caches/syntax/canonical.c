@@ -181,11 +181,10 @@ static int canonRelOf(CanonCapture *c, const Node *pool, int oldId) {
   const AstNode *src = &pool->ast[oldId];
   if (!canonNodeShareable(src)) return -1;
 
-  /* Recurse dulu (child dulu → rel urutan stabil), seperti parser. */
-  int relBase = c->count;
-  c->map[oldId] = relBase; /* reserve; menahan siklus (tak seharusnya ada) */
-  c->count++;
-
+  /* Post-order: anak diberi rel LEBIH DULU, induk sesudahnya. Urutan ini
+   * sama dengan keluaran parser (child id < parent id), jadi konsumen yang
+   * me-remap id secara berurutan — parseInterpExpr — tetap benar saat
+   * subtree hasil adopt dipakai. */
   AstNode dst = *src;
   switch (src->type) {
   case NODE_BINARY: {
@@ -274,8 +273,10 @@ static int canonRelOf(CanonCapture *c, const Node *pool, int oldId) {
   dst.line = 0;
   dst.row = 0;
 
-  c->out[relBase] = dst;
-  return relBase;
+  int rel = c->count++;
+  c->map[oldId] = rel;
+  c->out[rel] = dst;
+  return rel;
 }
 
 /* ---- Publish ---- */
@@ -411,7 +412,7 @@ static int canonInstall(Request *req, const CanonEntry *e) {
     }
     if (createAst(req->node, n) < 0) return -1;
   }
-  /* Root di-reserve duluan oleh DFS (rel kecil) — bukan rel terakhir. */
+  /* Post-order: root adalah rel TERAKHIR (anak selalu lebih dulu). */
   return base + e->rootRel;
 }
 

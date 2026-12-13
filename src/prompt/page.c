@@ -258,6 +258,7 @@ static bool pageExecute(const char *path, const char *entry, RuntimeValue req,
     return false;
   }
   setSourceFilePath(path);
+  resetUnsafeHtmlMode();
   addToHistory(state);
   addToInput(state);
   lexer(state);

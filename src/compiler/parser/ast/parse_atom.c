@@ -129,21 +129,14 @@ static int createInterpText(Request *req, const char *text, int len) {
  * Detects {{ expr }} (expression) and { name } (variable) patterns.
  * Returns NODE_STRING_INTERP node id, or -1 if no interpolation found.
  */
-static int tryParseStringInterp(Request *req, DataToken *data) {
-  if (!data || data->type != STRING)
-    return -1;
+static int tryParseStringInterp(Request *req, DataToken *data);
 
-  /* Get the raw string value (with quotes) */
-  const char *raw = data->value;
-  if (!raw) return -1;
-
-  size_t rawLen = strlen(raw);
-  if (rawLen < 2) return -1;
-
-  /* Strip surrounding quotes */
-  const char *inner = raw + 1;
-  int innerLen = (int)rawLen - 2;
-  if (innerLen <= 0) return -1;
+/* Inti interpolasi: `inner` adalah isi tanpa kutip pembuka/penutup. Baik
+ * string biasa maupun literal HTML memakai jalur ini, sehingga
+ * `<h1>Hi, {name}</h1>` menghasilkan teks + ekspresi yang sama seperti
+ * "Hi, {name}". */
+static int parseInterpInner(Request *req, const char *inner, int innerLen) {
+  if (!inner || innerLen <= 0) return -1;
 
   /* Quick check: does it contain any interpolation markers? */
   bool hasInterp = false;
@@ -303,6 +296,20 @@ done:
   return createStringInterp(req->node, parts, partCount);
 }
 
+static int tryParseStringInterp(Request *req, DataToken *data) {
+  if (!data || data->type != STRING)
+    return -1;
+
+  /* Nilai token masih berkutip. */
+  const char *raw = data->value;
+  if (!raw) return -1;
+
+  size_t rawLen = strlen(raw);
+  if (rawLen < 2) return -1;
+
+  return parseInterpInner(req, raw + 1, (int)rawLen - 2);
+}
+
 /**
  * parseAtom: memproses atom (IDENTIFIER atau NUMBER).
  */
@@ -346,6 +353,14 @@ int parseAtom(Request *req, DataToken *data) {
 
   case NULLABLE:
     return createString(req->node, data->value, NODE_NULLABLE);
+
+  /* Literal HTML mentah dari file @unsafe:html: nilainya teks apa adanya,
+   * tanpa interpolasi `{...}` dan tanpa unescape. */
+  case HTML: {
+    int interpId = parseInterpInner(req, data->value, data->value ? (int)strlen(data->value) : 0);
+    if (interpId >= 0) return interpId;
+    return createString(req->node, data->value, NODE_STRING);
+  }
 
   case STRING: {
     /* Try to parse as string interpolation first */

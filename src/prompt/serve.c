@@ -229,6 +229,7 @@ static bool serveExecScript(const char *path, ServeApp *app) {
     return false;
   }
   setSourceFilePath(path);
+  resetUnsafeHtmlMode();
   addToHistory(state);
   addToInput(state);
   lexer(state);

@@ -442,6 +442,7 @@ int run(const char *paths[], int length) {
   if (activeProfile) profileAdd(&activeProfile->load, profileStart);
 
   setSourceFilePath(index);
+  resetUnsafeHtmlMode(); /* pragma @unsafe:html hanya dari file ini */
 
   /* Cache pipeline (caches/pipeline.c): hasil generate + rewrite file
    * yang sama dipakai ulang tanpa lex + parse + rewrite — isi file

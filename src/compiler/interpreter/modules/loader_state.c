@@ -20,6 +20,21 @@ const char *g_source_file_path = NULL;
  * modul tidak — sehingga nilainya tidak pernah tertukar oleh import. */
 static const char *g_main_script_path = NULL;
 
+/* ---- Pragma @unsafe:html ----
+ * File yang menulis pragma di bagian atas (sebelum kode, boleh sesudah
+ * import) memilih jalur "HTML mentah": literal HTML `<h1>...</h1>` dan
+ * render(el, "<h1>...</h1>") diizinkan. Flag ini menyala saat lexer
+ * menemukan pragma di file mana pun yang dimuat (entry atau modul), dan
+ * di-reset di awal setiap file entry supaya proses panjang (rupa test,
+ * serve reload) tidak mewarisi izin file sebelumnya. */
+static bool g_unsafe_html = false;
+
+void setUnsafeHtmlMode(bool on) {
+  if (on) g_unsafe_html = true;
+}
+void resetUnsafeHtmlMode(void) { g_unsafe_html = false; }
+bool unsafeHtmlMode(void) { return g_unsafe_html; }
+
 void setSourceFilePath(const char *path) {
   g_source_file_path = path;
   if (path)
