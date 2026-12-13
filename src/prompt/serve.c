@@ -37,6 +37,7 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #else
 #define SERVE_SOCK 0
@@ -349,6 +350,20 @@ static void serveRespond(int client, const char *contentType, const char *body,
   if (bodyLen) serveSendAll(client, body, bodyLen);
 }
 
+/* Catatan network `rupa go dev`:
+ *   PATH METHOD STATUS TYPE SIZE TIME
+ * TIME = durasi request dalam milidetik. */
+static void serveLogRequest(const char *method, const char *target, int status,
+                            const char *type, size_t size,
+                            const struct timespec *start,
+                            const struct timespec *end) {
+  double ms = (double)(end->tv_sec - start->tv_sec) * 1000.0 +
+              (double)(end->tv_nsec - start->tv_nsec) / 1e6;
+  printf("%s %s %d %s %zu %.1fms\n", target, method, status,
+         (type && type[0]) ? type : "-", size, ms);
+  fflush(stdout);
+}
+
 /* ==================== runner ==================== */
 
 #if SERVE_SOCK
@@ -590,6 +605,9 @@ int serveRun(const char *path, const char *watchExtra, int portFallback, bool de
     int client = accept(listenFd, NULL, NULL);
     if (client < 0) continue;
 
+    struct timespec logStart;
+    clock_gettime(CLOCK_MONOTONIC, &logStart);
+
     char method[16] = {0}, target[1024] = {0};
     if (!serveReadRequest(client, method, sizeof(method), target, sizeof(target))) {
       close(client);
@@ -601,6 +619,10 @@ int serveRun(const char *path, const char *watchExtra, int portFallback, bool de
       static const char defaultBody[] = "rupa\n";
       serveRespond(client, "text/plain; charset=utf-8", defaultBody,
                    sizeof(defaultBody) - 1);
+      struct timespec logEnd;
+      clock_gettime(CLOCK_MONOTONIC, &logEnd);
+      serveLogRequest(method, target, 200, "text/plain",
+                      sizeof(defaultBody) - 1, &logStart, &logEnd);
       close(client);
       continue;
     }
@@ -615,6 +637,9 @@ int serveRun(const char *path, const char *watchExtra, int portFallback, bool de
           "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n"
           "Connection: close\r\n\r\n";
       serveSendAll(client, e50, sizeof(e50) - 1);
+      struct timespec logEnd;
+      clock_gettime(CLOCK_MONOTONIC, &logEnd);
+      serveLogRequest(method, target, 500, "-", 0, &logStart, &logEnd);
       close(client);
       continue;
     }
@@ -622,7 +647,12 @@ int serveRun(const char *path, const char *watchExtra, int portFallback, bool de
     const char *body = "";
     if (r.value.type == VALUE_STRING && r.value.as.string)
       body = r.value.as.string;
-    serveRespond(client, "text/html; charset=utf-8", body, strlen(body));
+    size_t bodyLen = strlen(body);
+    serveRespond(client, "text/html; charset=utf-8", body, bodyLen);
+    struct timespec logEnd;
+    clock_gettime(CLOCK_MONOTONIC, &logEnd);
+    serveLogRequest(method, target, 200, "text/html", bodyLen, &logStart,
+                    &logEnd);
     close(client);
   }
   return 0;

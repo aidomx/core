@@ -1,4 +1,5 @@
 #include <rupa.h>
+#include <time.h>
 
 /**
  * @brief `rupa go [target]` — runner class berbasis proyek
@@ -1058,16 +1059,36 @@ static int goDevServer(const GoSpec *spec) {
   for (;;) {
     int client = accept(fd, NULL, NULL);
     if (client < 0) continue;
+
+    struct timespec logStart;
+    clock_gettime(CLOCK_MONOTONIC, &logStart);
+
     /* Baca request minimal (buang) supaya browser tidak retry. */
     char junk[1024];
     ssize_t got = recv(client, junk, sizeof(junk) - 1, 0);
-    (void)got;
+    if (got <= 0) {
+      close(client);
+      continue;
+    }
+    junk[got] = '\0';
+
+    char method[16] = "-", path[256] = "-";
+    sscanf(junk, "%15s %255s", method, path);
+
     size_t sent = 0, len = sizeof(resp) - 1;
     while (sent < len) {
       ssize_t n = send(client, resp + sent, len - sent, 0);
       if (n <= 0) break;
       sent += (size_t)n;
     }
+
+    struct timespec logEnd;
+    clock_gettime(CLOCK_MONOTONIC, &logEnd);
+    double ms = (double)(logEnd.tv_sec - logStart.tv_sec) * 1000.0 +
+                (double)(logEnd.tv_nsec - logStart.tv_nsec) / 1e6;
+    printf("%s %s 200 text/plain 6 %.1fms\n", path, method, ms);
+    fflush(stdout);
+
     close(client);
   }
   return 0;
