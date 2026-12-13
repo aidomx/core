@@ -5,7 +5,7 @@
  * Test dispatcher — satu pintu untuk rupa test [...]
  *
  * Perilaku:
- *   rupa test --list                → tampilkan semua tests
+ *   rupa test --list                → tampilkan tests per kategori
  *   rupa test --list ast            → tampilkan tests/ast
  *   rupa test                       → jalankan tests/syntax
  *   rupa test ast                   → jalankan tests/ast
@@ -273,12 +273,32 @@ int testDispatch(const char *args[], int length) {
       fmtPrintList(&list, NULL, 0);
       fmtPathListFree(&list);
     } else {
-      /* Tanpa kategori: daftar semua file .rp di tests/. */
-      FmtPathList list = {0};
-      if (fmtCollectRp("tests", &list) != 0) return 1;
-      qsort(list.items, (size_t)list.count, sizeof(*list.items), fmtPathCmp);
-      fmtPrintList(&list, NULL, 0);
-      fmtPathListFree(&list);
+      /* Tanpa kategori: daftar per folder kategori, masing-masing dengan
+       * penomoran sendiri agar cocok dengan `rupa -t <kategori> <n>`. */
+      const char *seen[sizeof(testCategories) / sizeof(testCategories[0])];
+      int seenCount = 0;
+      int shown = 0;
+      for (size_t k = 0; k < sizeof(testCategories) / sizeof(testCategories[0]); k++) {
+        const char *kdir = testCategories[k].dir;
+        bool dup = false;
+        for (int s = 0; s < seenCount; s++)
+          if (strcmp(seen[s], kdir) == 0) dup = true;
+        if (dup) continue;
+        seen[seenCount++] = kdir;
+
+        FmtPathList list = {0};
+        if (testCollectPaths(kdir, NULL, &list) != 0) continue;
+        if (list.count == 0) {
+          fmtPathListFree(&list);
+          continue;
+        }
+        if (shown > 0) printf("\n");
+        printf("tests/%s:\n", kdir);
+        fmtPrintList(&list, NULL, 0);
+        fmtPathListFree(&list);
+        shown++;
+      }
+      if (shown == 0) printf("No .rp files found.\n");
     }
     return 0;
   }

@@ -376,28 +376,32 @@ static int loaderDispatchFmt(const Loader *ld) {
 static int loaderDispatchList(const Loader *ld) {
   const char **a = ld->args;
 
+  /* Daftar module milik `bade list`; rupa hanya mendaftar file test.
+   * list [tests] [category] dan -l [category] sama saja. */
   if (ld->cmd == CMD_LIST_L) {
-    /* -l = daftar modules; -l <category> = daftar file test kategori.
-     * Options lain diteruskan sebagai argv mentah (testDispatch/stdlibManage
-     * tetap pemilik parsing lanjutan). */
     if (ld->argc >= 2 && a[1][0] != '-') {
       const char *largs[] = {"-lt", a[1]};
-      return testDispatch(largs, 2);
-    }
-    const char *largs[] = {"list"};
-    return stdlibManage(largs, 1);
-  }
-
-  /* list = modules; list tests [category] = daftar file test. */
-  if (ld->argc >= 2 && strcmp(a[1], "tests") == 0) {
-    if (ld->argc >= 3) {
-      const char *largs[] = {"-lt", a[2]};
       return testDispatch(largs, 2);
     }
     const char *largs[] = {"-lt"};
     return testDispatch(largs, 1);
   }
-  return stdlibManage(a, ld->argc);
+
+  const char *category = NULL;
+  if (ld->argc >= 2 && a[1][0] != '-') {
+    if (strcmp(a[1], "tests") == 0) {
+      if (ld->argc >= 3) category = a[2];
+    } else {
+      category = a[1];
+    }
+  }
+
+  if (category && category[0] != '-') {
+    const char *largs[] = {"-lt", category};
+    return testDispatch(largs, 2);
+  }
+  const char *largs[] = {"-lt"};
+  return testDispatch(largs, 1);
 }
 
 static int loaderRun(const Loader *ld) {

@@ -26,8 +26,7 @@ rupa semantic <file.rp> Run semantic check on file
 rupa repl              Start REPL
 
 rupa test [category]   Run tests (default: syntax)
-rupa list              List local installed modules
-rupa list -g           List global installed modules
+rupa list [category]   List test files (tests/**/*.rp)
 
 rupa help              Show this help
 rupa help <topic>      Show topic: compiler, formatter, test,
@@ -77,7 +76,7 @@ Test commands
 
 rupa test [category]       Run category tests
 rupa test <category> <n,n> Run selected files by listed number
-rupa -lt [category]       List test files (all tests/ or one category)
+rupa -lt [category]       List test files (per category, or one category)
 
 Categories: syntax, ast, ir, irexec, exec, semantic, stress, fmt, codegen
 
@@ -87,7 +86,7 @@ Examples:
   rupa test exec               Run tests/execution/*.rp
   rupa test stress             Run tests/stress/*.rp
   rupa test syntax 1,2         Run selected files by listed number
-  rupa -lt                     List all tests/**/*.rp
+  rupa -lt                     List each category with its own numbering
   rupa -lt ast                 List tests/ast/*.rp
 
 Shortcuts:
@@ -121,9 +120,9 @@ Module commands
 
 rupa add [-g] <name> <path> [version]   Install a module
 rupa remove [-g] <name>                 Remove a module
-rupa list                               List local installed modules
-rupa list [-g]                          List global installed modules
 rupa update [-g] <name> <path>          Update a module
+
+List installed modules with `bade list` (local) or `bade list -g` (global).
 
 -g installs to the global archive: ~/.rupa/rupa_modules.tar.gz
 without -g, modules are stored locally: ./modules/rupa_modules.tar.gz
