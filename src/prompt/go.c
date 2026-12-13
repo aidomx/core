@@ -1,5 +1,4 @@
 #include <rupa.h>
-#include <time.h>
 
 /**
  * @brief `rupa go [target]` — runner class berbasis proyek

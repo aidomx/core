@@ -37,7 +37,6 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 #else
 #define SERVE_SOCK 0
