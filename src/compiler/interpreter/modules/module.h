@@ -77,6 +77,11 @@ RuntimeValue modValueForCaller(RuntimeValue mv, const char *caller_path);
  * import. */
 void moduleCacheReset(void);
 
+/* Dev server default: pertahankan modul stdlib yang stabil, buang modul
+ * project (path di bawah root) + modul bernilai state (`dom`, `reactive`).
+ * `full` membuang semuanya (template di res/ berubah). */
+void moduleCacheResetDev(const char *root, bool full);
+
 /* Jumlah entri module cache saat ini (mode `rupa profile --cache`). */
 int moduleCacheCount(void);
 

@@ -46,6 +46,98 @@ static int pageRootJoin(char *out, size_t cap, const char *rel) {
   return snprintf(out, cap, "%s", rel);
 }
 
+/* ==================== cache dev server default ==================== */
+
+/* Signature isi res/: hash tiap file dari path + ukuran + mtime. Dipakai
+ * untuk mendeteksi template/komponen/meta yang berubah. XOR agar urutan
+ * readdir tidak memengaruhi hasil. */
+static unsigned long long pageHashBytes(unsigned long long h, const void *data,
+                                        size_t len) {
+  const unsigned char *p = data;
+  for (size_t i = 0; i < len; i++) {
+    h ^= p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static long pageMtimeNsec(const struct stat *st) {
+#if defined(__APPLE__)
+  return st->st_mtimespec.tv_nsec;
+#else
+  return st->st_mtim.tv_nsec;
+#endif
+}
+
+static unsigned long long pageHashFile(unsigned long long h, const char *path,
+                                       const struct stat *st) {
+  time_t sec = st->st_mtime;
+  long nsec = pageMtimeNsec(st);
+  h = pageHashBytes(h, path, strlen(path));
+  h = pageHashBytes(h, &st->st_size, sizeof(st->st_size));
+  h = pageHashBytes(h, &sec, sizeof(sec));
+  h = pageHashBytes(h, &nsec, sizeof(nsec));
+  return h;
+}
+
+static unsigned long long pageHashRes(const char *dir) {
+  DIR *d = opendir(dir);
+  if (!d) return 0;
+
+  unsigned long long sig = 0;
+  struct dirent *entry;
+  while ((entry = readdir(d)) != NULL) {
+    if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+    char full[PATH_MAX];
+    int n = snprintf(full, sizeof(full), "%s/%s", dir, entry->d_name);
+    if (n < 0 || n >= (int)sizeof(full)) continue;
+
+    struct stat st;
+    /* lstat: symlink tidak diikuti agar tidak ada rekursi melingkar. */
+    if (lstat(full, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      sig ^= pageHashRes(full);
+    } else if (S_ISREG(st.st_mode)) {
+      unsigned long long fh = 14695981039346656037ULL;
+      sig ^= pageHashFile(fh, full, &st);
+    }
+  }
+  closedir(d);
+  return sig;
+}
+
+/* Siapkan cache modul untuk satu request dev server default.
+ *
+ * Modul stdlib yang stabil (`view`, `render`, `resources`, `fs`, …)
+ * dipertahankan antar request supaya tidak di-lex/parse/eksekusi ulang —
+ * itu biaya ~200 ms per request. Modul project dan modul state (`dom`,
+ * `reactive`) tetap dibuang. `res/` berubah → reset penuh agar
+ * `resources` memindai template baru. */
+void pageDevPrepare(const char *root) {
+  static bool ready = false;
+  static char lastRoot[PATH_MAX];
+  static unsigned long long lastResSig = 0;
+
+  char canon[PATH_MAX];
+  const char *base = (root && *root) ? root : ".";
+  if (!realpath(base, canon)) snprintf(canon, sizeof(canon), "%s", base);
+  size_t len = strlen(canon);
+  while (len > 1 && canon[len - 1] == '/')
+    canon[--len] = '\0';
+
+  char resDir[PATH_MAX];
+  int n = snprintf(resDir, sizeof(resDir), "%s/res", canon);
+  unsigned long long resSig =
+      (n > 0 && n < (int)sizeof(resDir)) ? pageHashRes(resDir) : 0;
+
+  bool full = !ready || strcmp(canon, lastRoot) != 0 || resSig != lastResSig;
+  ready = true;
+  lastResSig = resSig;
+  snprintf(lastRoot, sizeof(lastRoot), "%s", canon);
+
+  moduleCacheResetDev(canon, full);
+}
+
 /* Route → path file halaman. false bila tidak ada kandidat yang ada. */
 static bool pageResolvePath(const char *route, char *out, size_t cap) {
   if (!route || route[0] != '/') return false;

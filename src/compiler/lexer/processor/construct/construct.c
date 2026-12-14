@@ -156,13 +156,15 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
   if (pragmaStart >= 0 && state->input->flags) state->input->flags->unsafeHtml = true;
   bool htmlMode = state->input->flags && state->input->flags->unsafeHtml;
 
+  /* Posisi baris/kolom dihitung inkremental: hanya byte antara lokasi
+   * terakhir dan `p` saat ini yang dipindai. Versi lama mengulang dari
+   * awal file untuk SETIAP token — O(n²) dan membuat file 1.200 baris
+   * butuh ~1 detik hanya untuk lexing. `p` selalu maju di loop ini. */
+  int line = 1, row = 1, locPos = 0;
+
   while (p < end) {
     char c = s[p];
-    /* Keep token locations tied to the actual source cursor. The old
-     * input->line value is REPL-oriented and remains 0 for file input, which
-     * made every lexer/parser/runtime error lose its source line. */
-    int line = 1, row = 1;
-    for (int i = 0; i < p; i++) {
+    for (int i = locPos; i < p; i++) {
       if (s[i] == '\n') {
         line++;
         row = 1;
@@ -170,6 +172,7 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
         row++;
       }
     }
+    locPos = p;
     state->input->line = line;
     state->input->row = row;
 

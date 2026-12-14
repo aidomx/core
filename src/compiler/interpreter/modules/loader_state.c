@@ -153,6 +153,41 @@ void moduleCachePut(char *canonical_owned, RuntimeValue v) {
  * — tanpa free manual, selaras pola GC arena di file ini. */
 void moduleCacheReset(void) { g_module_cache_count = 0; }
 
+/* Dev server default: cache modul stdlib lintas request supaya import
+ * `rupa.view` tidak di-lex/parse/eksekusi ulang tiap request (itu
+ * ~200 ms untuk view/resources), tetapi modul milik project tetap
+ * dieksekusi ulang agar state aplikasi tidak bocor antar request dan
+ * perubahan source langsung terlihat. `full` = buang semua (dipakai saat
+ * file di res/ berubah sehingga resources harus scan ulang template).
+ *
+ * Modul `dom` dan `reactive` menyimpan state runtime (texts/scripts/
+ * signal), jadi selalu dibuang meski di luar root project. `view/render`
+ * yang tetap ter-cache hanya memakai fungsi murni dari dom (handlers,
+ * browserSource). */
+static bool modulePathUnder(const char *path, const char *root) {
+  size_t n = strlen(root);
+  if (n == 0) return false;
+  return strncmp(path, root, n) == 0 && (path[n] == '/' || path[n] == '\0');
+}
+
+static bool modulePathVolatileStdlib(const char *path) {
+  return strstr(path, "/dom/") != NULL || strstr(path, "/reactive/") != NULL;
+}
+
+void moduleCacheResetDev(const char *root, bool full) {
+  if (full || !root || !*root) {
+    g_module_cache_count = 0;
+    return;
+  }
+  int write = 0;
+  for (int i = 0; i < g_module_cache_count; i++) {
+    char *path = g_module_cache[i].path;
+    if (modulePathUnder(path, root) || modulePathVolatileStdlib(path)) continue;
+    g_module_cache[write++] = g_module_cache[i];
+  }
+  g_module_cache_count = write;
+}
+
 int moduleCacheCount(void) { return g_module_cache_count; }
 
 /* Bangun object whole-env dari bindings module — dipakai jalur whole-env
