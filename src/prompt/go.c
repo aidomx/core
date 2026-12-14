@@ -1017,82 +1017,15 @@ static int goRunFile(const char *path, const GoOptions *opt) {
 
 /* Server default mode dev — berpacu dari .spec.settings (design:
  * "sistem akan menjalankan server default yang berpacu dari
- * .spec.settings"). serve.rp milik user (bila ada) jalan dulu via
- * goRunFile; server default meng-hold proses di depan. Placeholder:
- * balasan HTTP 200 minimal sampai template .rpx aktif. */
-static int goDevServer(const GoSpec *spec) {
-#ifdef _WIN32
-  (void)spec;
-  fprintf(stderr, "rupa go: dev server belum didukung di platform ini\n");
-  return 1;
-#else
+ * .spec.settings"). Tanpa serve.rp, server ini menyajikan halaman
+ * otomatis dari entry app/main.rp / main.rp (`/`) dan app/<path>.rp,
+ * plus fallback file statis di akar project. Hot reload aktif karena
+ * halaman di-parse ulang tiap request. */
+static int goDevServer(const GoSpec *spec, const char *entry) {
   int port = atoi(spec->settings.port ? spec->settings.port : "8000");
   if (port <= 0 || port > 65535) port = 8000;
-
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) {
-    fprintf(stderr, "rupa go: dev server socket gagal\n");
-    return 1;
-  }
-  int one = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-  struct sockaddr_in addr = {0};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_ANY);
-  addr.sin_port = htons((unsigned short)port);
-  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
-      listen(fd, 16) < 0) {
-    fprintf(stderr, "rupa go: dev server gagal bind port %d\n", port);
-    close(fd);
-    return 1;
-  }
-
-  printf("rupa go: dev server listening on %s://%s:%d\n",
-         spec->settings.protocol ? spec->settings.protocol : "http",
-         spec->settings.host ? spec->settings.host : "127.0.0.1", port);
-  printf("rupa go: Ctrl+C untuk berhenti\n");
-  fflush(stdout);
-
-  static const char resp[] =
-      "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n"
-      "Connection: close\r\n\r\nrupa\n\n";
-  for (;;) {
-    int client = accept(fd, NULL, NULL);
-    if (client < 0) continue;
-
-    struct timespec logStart;
-    clock_gettime(CLOCK_MONOTONIC, &logStart);
-
-    /* Baca request minimal (buang) supaya browser tidak retry. */
-    char junk[1024];
-    ssize_t got = recv(client, junk, sizeof(junk) - 1, 0);
-    if (got <= 0) {
-      close(client);
-      continue;
-    }
-    junk[got] = '\0';
-
-    char method[16] = "-", path[256] = "-";
-    sscanf(junk, "%15s %255s", method, path);
-
-    size_t sent = 0, len = sizeof(resp) - 1;
-    while (sent < len) {
-      ssize_t n = send(client, resp + sent, len - sent, 0);
-      if (n <= 0) break;
-      sent += (size_t)n;
-    }
-
-    struct timespec logEnd;
-    clock_gettime(CLOCK_MONOTONIC, &logEnd);
-    double ms = (double)(logEnd.tv_sec - logStart.tv_sec) * 1000.0 +
-                (double)(logEnd.tv_nsec - logStart.tv_nsec) / 1e6;
-    printf("%s %s 200 text/plain 6 %.1fms\n", path, method, ms);
-    fflush(stdout);
-
-    close(client);
-  }
-  return 0;
-#endif
+  return httpRunDefaultDev(entry, spec->root ? spec->root : ".", port,
+                           spec->hot.reload);
 }
 
 /* ==================== command ==================== */
@@ -1183,6 +1116,7 @@ int goCompile(const char *paths[], int length) {
   /* `root: .` (design): semua path project berikutnya dihitung dari
    * sini, bukan cwd proses. */
   goSetProjectRoot(spec.root);
+  pageSetRoot(spec.root);
   goSpecResolveAliases(&spec);
   if (!opt.haveTarget) {
     opt.target = spec.target;
@@ -1348,7 +1282,7 @@ int goCompile(const char *paths[], int length) {
     }
     status = goRunFile(opt.path, &opt);
     if (status != 0) return status;
-    status = goDevServer(&spec);
+    status = goDevServer(&spec, opt.path);
   } else {
     status = goRunFile(opt.path, &opt);
   }

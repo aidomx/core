@@ -30,6 +30,22 @@
 
 /* ==================== resolver path ==================== */
 
+/* Akar project untuk path halaman relatif (`app/...`). `rupa go` memasang
+ * root dari .spec supaya halaman otomatis tetap ketemu walau perintah
+ * dijalankan dari subdirektori. NULL/"." = relatif cwd (perilaku lama). */
+static const char *g_page_root = NULL;
+
+void pageSetRoot(const char *root) {
+  g_page_root = (root && *root && strcmp(root, ".") != 0) ? root : NULL;
+}
+
+/* Gabungkan path halaman relatif dengan akar project (bila ada). */
+static int pageRootJoin(char *out, size_t cap, const char *rel) {
+  const char *root = g_page_root;
+  if (root && *root) return snprintf(out, cap, "%s/%s", root, rel);
+  return snprintf(out, cap, "%s", rel);
+}
+
 /* Route → path file halaman. false bila tidak ada kandidat yang ada. */
 static bool pageResolvePath(const char *route, char *out, size_t cap) {
   if (!route || route[0] != '/') return false;
@@ -62,10 +78,13 @@ static bool pageResolvePath(const char *route, char *out, size_t cap) {
   char candidates[2][PATH_MAX];
   int count = 0;
   if (rel[0] == '\0') {
-    snprintf(candidates[count++], PATH_MAX, "app/main.rp");
+    pageRootJoin(candidates[count++], PATH_MAX, "app/main.rp");
   } else {
-    snprintf(candidates[count++], PATH_MAX, "app/%s.rp", rel);
-    snprintf(candidates[count++], PATH_MAX, "app/%s/main.rp", rel);
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "app/%s.rp", rel);
+    pageRootJoin(candidates[count++], PATH_MAX, tmp);
+    snprintf(tmp, sizeof(tmp), "app/%s/main.rp", rel);
+    pageRootJoin(candidates[count++], PATH_MAX, tmp);
   }
 
   struct stat st;
@@ -116,13 +135,12 @@ static bool pageResolveModule(const char *module, char *out, size_t cap) {
     const char *rel = name;
     if (rel[0] == '/') rel++;
     if (!strncmp(rel, "app/", 4)) {
-      if (pageFileExists(rel)) {
-        snprintf(out, cap, "%s", rel);
-        return true;
-      }
-      return false;
+      pageRootJoin(candidate, sizeof(candidate), rel);
+    } else {
+      char tmp[PATH_MAX];
+      snprintf(tmp, sizeof(tmp), "app/%s", rel);
+      pageRootJoin(candidate, sizeof(candidate), tmp);
     }
-    snprintf(candidate, sizeof(candidate), "app/%s", rel);
     if (pageFileExists(candidate)) {
       snprintf(out, cap, "%s", candidate);
       return true;
@@ -143,15 +161,18 @@ static bool pageResolveModule(const char *module, char *out, size_t cap) {
   if (strcmp(name, lower) != 0 && strcmp(name, lowerSeg) != 0) bases[baseCount++] = name;
 
   char candidate[PATH_MAX];
+  char tmp[PATH_MAX];
   for (int i = 0; i < baseCount; i++) {
-    snprintf(candidate, sizeof(candidate), "app/%s.rp", bases[i]);
+    snprintf(tmp, sizeof(tmp), "app/%s.rp", bases[i]);
+    pageRootJoin(candidate, sizeof(candidate), tmp);
     if (pageFileExists(candidate)) {
       snprintf(out, cap, "%s", candidate);
       return true;
     }
   }
   for (int i = 0; i < baseCount; i++) {
-    snprintf(candidate, sizeof(candidate), "app/%s/main.rp", bases[i]);
+    snprintf(tmp, sizeof(tmp), "app/%s/main.rp", bases[i]);
+    pageRootJoin(candidate, sizeof(candidate), tmp);
     if (pageFileExists(candidate)) {
       snprintf(out, cap, "%s", candidate);
       return true;
@@ -220,15 +241,32 @@ static RuntimeValue pageCallEntry(RuntimeValue fn, RuntimeValue self,
 
 /* ==================== eksekusi halaman ==================== */
 
-/* Return string = body (kalau halaman tidak menulis res.body). */
+/* Hasil halaman: string = body; object = response lengkap
+ * { status, location, contentType, body } (bentuk yang dipakai
+ * class main construct() / fungsi main). res.body eksplisit menang. */
 static void pageApplyReturnedBody(RuntimeValue res, RuntimeValue returned) {
+  RuntimeValue current = valueNull();
+  bool has_body = valueObjectGet(res, "body", &current) && current.type == VALUE_STRING &&
+                  current.as.string && current.as.string[0];
+
   if (returned.type == VALUE_STRING && returned.as.string && returned.as.string[0]) {
-    RuntimeValue current = valueNull();
-    bool has_body = valueObjectGet(res, "body", &current) &&
-                    current.type == VALUE_STRING && current.as.string &&
-                    current.as.string[0];
     if (!has_body) valueObjectSet(&res, "body", valueString(returned.as.string));
+    return;
   }
+  if (returned.type != VALUE_OBJECT) return;
+
+  RuntimeValue field;
+  if (valueObjectGet(returned, "status", &field) && field.type == VALUE_NUMBER)
+    valueObjectSet(&res, "status", field);
+  if (!has_body && valueObjectGet(returned, "body", &field) && field.type == VALUE_STRING &&
+      field.as.string && field.as.string[0])
+    valueObjectSet(&res, "body", valueString(field.as.string));
+  if (valueObjectGet(returned, "contentType", &field) && field.type == VALUE_STRING &&
+      field.as.string && field.as.string[0])
+    valueObjectSet(&res, "contentType", valueString(field.as.string));
+  if (valueObjectGet(returned, "location", &field) && field.type == VALUE_STRING &&
+      field.as.string && field.as.string[0])
+    valueObjectSet(&res, "location", valueString(field.as.string));
 }
 
 /* Jalankan satu file halaman. `entry` NULL/kosong = main() / class main
@@ -383,6 +421,13 @@ static bool pageExecute(const char *path, const char *entry, RuntimeValue req,
 bool pageRun(const char *route, RuntimeValue req, RuntimeValue res, Error *error) {
   char path[PATH_MAX];
   if (!pageResolvePath(route, path, sizeof(path))) return false;
+  return pageExecute(path, NULL, req, res, error);
+}
+
+/* Jalankan file halaman eksplisit (path absolut/relatif) — dipakai dev
+ * server default untuk entry app/main.rp atau main.rp. */
+bool pageRunPath(const char *path, RuntimeValue req, RuntimeValue res, Error *error) {
+  if (!path || !path[0]) return false;
   return pageExecute(path, NULL, req, res, error);
 }
 
