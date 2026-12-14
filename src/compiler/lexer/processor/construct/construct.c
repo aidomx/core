@@ -328,6 +328,24 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
       }
     }
 
+    /* File tanpa pragma: literal HTML utuh tetap dibaca sebagai operator
+     * '<', sehingga dulu statement seperti `println(<h1>Hi</h1>)` hilang
+     * tanpa jejak (exit 0, tanpa output). Beri warning sekali — bukan
+     * error — lalu lanjutkan sebagai perbandingan agar `a < b` tetap
+     * berperilaku sama. */
+    if (c == '<' && !htmlMode && expectValue && state->input->flags &&
+        !state->input->flags->warnedUnsafeHtml) {
+      int probe = p;
+      if (scanHtmlLiteral(s, p, end, &probe)) {
+        state->input->flags->warnedUnsafeHtml = true;
+        const char *file = getSourceFilePath();
+        fprintf(stderr,
+                "%s:%d:%d: warning: HTML literal requires @unsafe:html at the top of the "
+                "file; '<' is treated as comparison\n",
+                file ? file : "<input>", line, row);
+      }
+    }
+
     /* Literal HTML mentah: <h1>Hello</h1> → satu token HTML berisi teks
      * apa adanya (tanpa interpolasi `{...}`). Hanya di file ber-pragma
      * @unsafe:html, jadi operator `<` biasa tidak berubah arti. Posisi

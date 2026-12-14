@@ -65,6 +65,8 @@ Flags *createFlags(size_t size) {
   flags->isPrint = false;
 
   // Final / State
+  flags->unsafeHtml = false;
+  flags->warnedUnsafeHtml = false;
   flags->isComplete = false;
   flags->isWaiting = false;
 

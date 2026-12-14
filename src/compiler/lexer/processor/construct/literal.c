@@ -35,18 +35,17 @@ int processString(State *state, int start, int end, int *next, bool *waiting) {
   return -1;
 }
 
-/* Literal HTML mentah — hanya dipanggil di file ber-pragma @unsafe:html.
+/* Bentuk tag HTML utuh mulai `start`; isi *next dengan offset setelah tag.
  *
- * `start` menunjuk '<' dari tag pembuka. Nilai token = teks HTML apa
- * adanya (tanpa kutip), jadi parser memperlakukannya sebagai string tanpa
- * interpolasi `{...}`. Tag berpasangan dihitung berlapis untuk nama yang
- * sama (<div><div></div></div>). Bila bentuknya bukan tag yang utuh —
- * mis. `a < b` atau `x<b` — fungsi gagal dan lexer memakai operator '<'.
+ * Tidak menambah token — dipakai processHtmlLiteral untuk file ber-pragma
+ * dan oleh lexer untuk mendeteksi literal HTML pada file tanpa pragma
+ * (peringatan, bukan error). `start` menunjuk '<' dari tag pembuka; tag
+ * berpasangan dihitung berlapis untuk nama yang sama
+ * (<div><div></div></div>). `a < b` / `x<b` gagal di sini.
  */
-int processHtmlLiteral(State *state, int start, int end, int *next) {
-  const char *s = state->input->content;
+int scanHtmlLiteral(const char *s, int start, int end, int *next) {
   int p = start + 1;
-  if (p >= end || s[start] != '<') return 0;
+  if (!s || p >= end || s[start] != '<') return 0;
 
   /* <!doctype ...> dan <!-- ... --> sepanjang sampai '>' pertama. */
   if (s[p] == '!') {
@@ -56,10 +55,6 @@ int processHtmlLiteral(State *state, int start, int end, int *next) {
       q++;
     }
     if (q >= end) return 0;
-    char *value = substring(s, start, q + 1);
-    if (!value) return 0;
-    addToken(state->tokens, createDataToken(value, NULL, HTML, line_of(state), start));
-    gcfree(value);
     *next = q + 1;
     return 1;
   }
@@ -98,10 +93,6 @@ int processHtmlLiteral(State *state, int start, int end, int *next) {
   while (lastNonSpace > nameStart && (s[lastNonSpace] == ' ' || s[lastNonSpace] == '\t'))
     lastNonSpace--;
   if (s[lastNonSpace] == '/') {
-    char *value = substring(s, start, q + 1);
-    if (!value) return 0;
-    addToken(state->tokens, createDataToken(value, NULL, HTML, line_of(state), start));
-    gcfree(value);
     *next = q + 1;
     return 1;
   }
@@ -126,10 +117,6 @@ int processHtmlLiteral(State *state, int start, int end, int *next) {
           while (e < end && s[e] != '>')
             e++;
           if (e >= end) return 0;
-          char *value = substring(s, start, e + 1);
-          if (!value) return 0;
-          addToken(state->tokens, createDataToken(value, NULL, HTML, line_of(state), start));
-          gcfree(value);
           *next = e + 1;
           return 1;
         }
@@ -141,6 +128,24 @@ int processHtmlLiteral(State *state, int start, int end, int *next) {
     r++;
   }
   return 0;
+}
+
+/* Literal HTML mentah — hanya dipanggil di file ber-pragma @unsafe:html.
+ *
+ * Nilai token = teks HTML apa adanya (tanpa kutip), jadi parser
+ * memperlakukannya sebagai string tanpa interpolasi `{...}`.
+ */
+int processHtmlLiteral(State *state, int start, int end, int *next) {
+  const char *s = state->input->content;
+  int htmlNext = start;
+  if (!scanHtmlLiteral(s, start, end, &htmlNext)) return 0;
+
+  char *value = substring(s, start, htmlNext);
+  if (!value) return 0;
+  addToken(state->tokens, createDataToken(value, NULL, HTML, line_of(state), start));
+  gcfree(value);
+  *next = htmlNext;
+  return 1;
 }
 
 int processNumber(State *state, int start, int end, int *next, bool *waiting) {
