@@ -335,7 +335,31 @@ static RuntimeValue pageCallEntry(RuntimeValue fn, RuntimeValue self,
 
 /* Hasil halaman: string = body; object = response lengkap
  * { status, location, contentType, body } (bentuk yang dipakai
- * class main construct() / fungsi main). res.body eksplisit menang. */
+ * class main construct() / fungsi main). res.body eksplisit menang.
+ *
+ * `body` boleh object/array/angka/bool: nilainya diserialisasi JSON,
+ * sehingga endpoint seperti `{ body: { status: "Ok" } }` tidak perlu
+ * memanggil json.stringify sendiri. */
+static bool pageBodyFromValue(RuntimeValue value, RuntimeValue *out) {
+  switch (value.type) {
+    case VALUE_OBJECT:
+    case VALUE_ARRAY:
+    case VALUE_NUMBER:
+    case VALUE_DECIMAL:
+    case VALUE_BOOLEAN:
+      break;
+    default:
+      return false;
+  }
+
+  InterpreterResult json = jsonStringify(1, &value, NULL, NULL);
+  if (json.flow != FLOW_NORMAL || json.value.type != VALUE_STRING ||
+      !json.value.as.string)
+    return false;
+  *out = json.value;
+  return true;
+}
+
 static void pageApplyReturnedBody(RuntimeValue res, RuntimeValue returned) {
   RuntimeValue current = valueNull();
   bool has_body = valueObjectGet(res, "body", &current) && current.type == VALUE_STRING &&
@@ -350,9 +374,14 @@ static void pageApplyReturnedBody(RuntimeValue res, RuntimeValue returned) {
   RuntimeValue field;
   if (valueObjectGet(returned, "status", &field) && field.type == VALUE_NUMBER)
     valueObjectSet(&res, "status", field);
-  if (!has_body && valueObjectGet(returned, "body", &field) && field.type == VALUE_STRING &&
-      field.as.string && field.as.string[0])
-    valueObjectSet(&res, "body", valueString(field.as.string));
+  if (!has_body && valueObjectGet(returned, "body", &field)) {
+    if (field.type == VALUE_STRING && field.as.string && field.as.string[0]) {
+      valueObjectSet(&res, "body", valueString(field.as.string));
+    } else {
+      RuntimeValue json;
+      if (pageBodyFromValue(field, &json)) valueObjectSet(&res, "body", json);
+    }
+  }
   if (valueObjectGet(returned, "contentType", &field) && field.type == VALUE_STRING &&
       field.as.string && field.as.string[0])
     valueObjectSet(&res, "contentType", valueString(field.as.string));

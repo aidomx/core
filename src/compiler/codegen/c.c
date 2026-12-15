@@ -1057,7 +1057,7 @@ static int runCC(const char *sourceC, const char *output) {
   shellQuote(qOutput, sizeof(qOutput), output);
   int n = snprintf(cmd, sizeof(cmd),
                    "%s -std=gnu11 %s %s %s -Wl,--start-group %s %s -Wl,--end-group "
-                   "-lm -lpthread -lssl -lcrypto -o %s",
+                   "-lm -lpthread -lssl -lcrypto -lsqlite3 -o %s",
                    cc, inc, incDot, qSource, qLib, qLibB, qOutput);
   /* baris command yang terpotong jadi command salah — gagalkan build */
   if (n < 0 || n >= (int)sizeof(cmd)) return 1;
