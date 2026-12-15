@@ -119,7 +119,7 @@ static void irTypeName(IRType *t, char *out, size_t cap) {
   if (t->kind == IR_TYPE_ARRAY && t->element) {
     char elem[128];
     irTypeName(t->element, elem, sizeof(elem));
-    snprintf(out, cap, "%s[]", elem);
+    rupaCat3(out, cap, elem, "[]", NULL);
     return;
   }
   snprintf(out, cap, "%s", t->name ? t->name : "?");

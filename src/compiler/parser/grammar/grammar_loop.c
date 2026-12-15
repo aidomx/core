@@ -1,5 +1,46 @@
 #include <rupa.h>
 
+/* Operator pembanding paling atas pada node kondisi loop (`<`, `<=`, `>`, `>=`),
+ * atau NULL bila kondisinya bukan perbandingan (mis. `for x`). */
+static const char *loopCondOp(Request *r, int cond) {
+  if (!r->node || cond < 0 || cond >= r->node->length)
+    return NULL;
+  AstNode *n = &r->node->ast[cond];
+  if (n->type != NODE_BINARY || !n->binary.op)
+    return NULL;
+  return n->binary.op;
+}
+
+/* Arah loop tidak bisa diganggu gugat: `for` selalu maju (hanya `<`/`<=`),
+ * `rev` selalu mundur (hanya `>`/`>=`). Kondisi dengan arah berlawanan
+ * dilaporkan sebagai SyntaxError, bukan diam-diam dibalik. */
+static bool loopDirectionOk(const char *kind, const char *op) {
+  if (!op)
+    return true;
+  if (!strcmp(kind, "for"))
+    return strcmp(op, ">") && strcmp(op, ">=");
+  if (!strcmp(kind, "rev"))
+    return strcmp(op, "<") && strcmp(op, "<=");
+  return true;
+}
+
+static int loopDirectionError(Request *r, Token *t, int a, const char *kind,
+                             const char *op) {
+  char message[256];
+  if (!strcmp(kind, "for"))
+    snprintf(message, sizeof(message),
+             "'for' counts up: use '<' or '<=' instead of '%s' (use 'rev' to count down)",
+             op);
+  else
+    snprintf(message, sizeof(message),
+             "'rev' counts down: use '>' or '>=' instead of '%s' (use 'for' to count up)",
+             op);
+  if (r->error)
+    addSourceError(r->error, "SyntaxError", message, t->data[a].line, t->data[a].row,
+                   ERR_SYNTAX);
+  return GRAMMAR_ERROR;
+}
+
 int grammarParseLoop(Request *r, int a, int b, int limit, int *pos) {
   Token *t = r->tokens;
   const char *k = t->data[a].value;
@@ -58,16 +99,48 @@ int grammarParseLoop(Request *r, int a, int b, int limit, int *pos) {
        * (NODE_ASSIGN — sama dengan `i = 0` statement biasa), bukan
        * expression: `=` di Rupa bukan expression, jadi grammarParseExpr
        * akan menghasilkan Binary("=") yang tidak menulis variable. */
+      /* Segmen ketiga opsional: `; i += 2` — step tiap iterasi,
+       * GANTI increment/decrement bawaan (+1/-1). `;` penutup gaya C
+       * (`i += 2; {`) diabaikan. */
+      int semi2 = -1;
+      for (int i = semi + 1; i < sep; i++)
+        if (t->data[i].type == SEMICOLON) {
+          semi2 = i;
+          break;
+        }
+      int condEnd = semi2 > 0 ? semi2 : sep;
+      int step = -1;
+      if (semi2 > 0) {
+        int s0 = semi2 + 1, s1 = sep;
+        while (s1 > s0 &&
+               (t->data[s1 - 1].type == SEMICOLON || grammarIsWhitespace(t, s1 - 1)))
+          s1--;
+        if (s1 > s0) {
+          int stmp = s0;
+          step = grammarParseAssignment(r, s0, s1, &stmp);
+          /* Step compound (`i += 2`, `i -= 1`, ...) bukan assignment polos:
+           * coba grammarParseUpdate sebelum menyerah. Tanpa ini, seluruh
+           * header `for` gagal dan error yang keluar `unexpected token 'for'`. */
+          if (step == GRAMMAR_NO_MATCH) {
+            int utmp = s0;
+            step = grammarParseUpdate(r, s0, s1, &utmp);
+          }
+          if (step < 0 || step == GRAMMAR_NO_MATCH)
+            return GRAMMAR_NO_MATCH;
+        }
+      }
       int ptmp = semi;
       int init = grammarParseAssignment(r, a + 1, semi, &ptmp);
-      int cond = grammarParseExpr(r, semi + 1, sep);
+      int cond = grammarParseExpr(r, semi + 1, condEnd);
       if (init < 0 || init == GRAMMAR_NO_MATCH || cond < 0)
         return GRAMMAR_NO_MATCH;
+      if (!loopDirectionOk(k, loopCondOp(r, cond)))
+        return loopDirectionError(r, t, a, k, loopCondOp(r, cond));
       int bs = (sep < b && t->data[sep].type == COLON) ? sep + 1 : sep;
       int next = b;
       int body = grammarParseKeywordBody(r, bs, limit, &next);
       *pos = next;
-      return createLoopInit(r->node, k, init, cond, body);
+      return createLoopInit(r->node, k, init, cond, step, body);
     }
     /* `init;` tanpa cond → biarkan jalur umum (semicolon bukan bagian
      * header loop yang sah di sini). */
@@ -80,6 +153,8 @@ int grammarParseLoop(Request *r, int a, int b, int limit, int *pos) {
       break;
     }
   int c = grammarParseExpr(r, a + 1, sep);
+  if (c >= 0 && !loopDirectionOk(k, loopCondOp(r, c)))
+    return loopDirectionError(r, t, a, k, loopCondOp(r, c));
   int bs = (sep < b && t->data[sep].type == COLON) ? sep + 1 : sep;
   int next = b;
   int body = grammarParseKeywordBody(r, bs, limit, &next);

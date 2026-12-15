@@ -86,15 +86,18 @@ InterpreterResult interpretRevLoop(Node *node, AstNode *ast, RuntimeEnv *env,
   }
 
   if (range) {
-    /* Binding loop implisit (design loop): variable belum ada saat loop
-     * mulai = binding milik loop — di-unbind setelah loop (print(i) =>
-     * undefined). preExisting di-capture sebelum semSet pertama. */
+    /* Counter = variable user itu sendiri: kondisi dan decrement membaca
+     * nilai variable saat itu, jadi body yang mengubah counter ikut
+     * menentukan jumlah iterasi. Binding implisit di-unbind setelah loop
+     * (print(i) => undefined). */
+    semSet(env, name, valueNumber(value));
     for (;;) {
+      if (semGet(env, name, &current) && current.type == VALUE_NUMBER)
+        value = current.as.number;
       bool valid = op ? evalRevCondition(value, bound, op) : (value >= 0);
       if (!valid)
         break;
 
-      semSet(env, name, valueNumber(value));
       InterpreterResult r = interpretNode(node, ast->loop.body, env, error);
       *last = r.value;
 
@@ -103,12 +106,22 @@ InterpreterResult interpretRevLoop(Node *node, AstNode *ast, RuntimeEnv *env,
       if (r.flow == FLOW_BREAK)
         break;
 
+      /* Step: segmen ketiga header (`i -= 2`) GANTI decrement -1
+       * bawaan. Step membaca nilai counter saat itu. */
+      if (ast->loop.step >= 0) {
+        InterpreterResult s =
+            interpretNode(node, ast->loop.step, env, error);
+        if (s.flow == FLOW_RETURN || s.flow == FLOW_ERROR)
+          return s;
+        continue;
+      }
+
+      if (semGet(env, name, &current) && current.type == VALUE_NUMBER)
+        value = current.as.number;
       value--;
+      semSet(env, name, valueNumber(value));
     }
 
-    // Setelah rev 10..0
-    // Nilai original menjadi -1
-    semSet(env, name, valueNumber(value));
     if (!preExisting)
       semUnsetLocal(env, name);
     return resultNormal(*last);

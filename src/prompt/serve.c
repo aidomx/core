@@ -120,7 +120,7 @@ static uint64_t serveHashNumber(uint64_t h, long long n) {
 }
 
 /* File yang ikut hot watch. Selain .rp/.rpx, aset (markdown, CSS, gambar,
- * JSON, font, …) juga dihitung: `res/*.md` yang diedit harus mengubah
+ * JSON, font, …) juga dihitung: file `.md` di `res/` yang diedit harus mengubah
  * snapshot walau bukan source Rupa. Hidden file dan backup editor (~)
  * dilewati agar .git/swap tidak memicu reload palsu. */
 static bool serveWatchFile(const char *name) {

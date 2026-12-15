@@ -105,7 +105,7 @@ int addToken(Token *tokens, DataToken data) {
   return 0;
 }
 
-DataToken createDataToken(char *input, char *safetyType, TokenType tokenType,
+DataToken createDataToken(const char *input, const char *safetyType, TokenType tokenType,
                           int line, int row) {
   DataToken data = {.line = line,
                     .row = row,

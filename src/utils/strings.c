@@ -2,9 +2,9 @@
 
 void clearScreen() {
 #ifdef _WIN32
-  system("cls");
+  rupaRunShell("cls");
 #else
-  system("clear");
+  rupaRunShell("clear");
 #endif
 }
 

@@ -96,9 +96,9 @@ char *modResolveModulePath(const char *module_path) {
 
 char *modJoinPath(const char *dir, const char *rel) {
   if (!dir || !rel) return rel ? strdup(rel) : NULL;
-  int dlen = (int)strlen(dir);
-  int rlen = (int)strlen(rel);
-  int need_sep = (dlen > 0 && dir[dlen - 1] != '/');
+  size_t dlen = strlen(dir);
+  size_t rlen = strlen(rel);
+  size_t need_sep = (dlen > 0 && dir[dlen - 1] != '/') ? 1 : 0;
   char *buf = malloc(dlen + need_sep + rlen + 1);
   if (!buf) return NULL;
   memcpy(buf, dir, dlen);

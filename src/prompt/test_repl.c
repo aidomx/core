@@ -37,7 +37,13 @@ void testRepl(const char *paths[], int length) {
       failed++;
       continue;
     }
-    fread(content, 1, fsize, fp);
+    if (fsize < 0 || fread(content, 1, (size_t)fsize, fp) != (size_t)fsize) {
+      free(content);
+      fclose(fp);
+      printf("FAIL | %s (read failed)\n", paths[i]);
+      failed++;
+      continue;
+    }
     content[fsize] = '\0';
     fclose(fp);
 

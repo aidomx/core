@@ -81,9 +81,18 @@ void testExec(const char *paths[], int length) {
       continue;
     }
 
-    Request request = createRequest(tokens, 10);
-    Node *node = processGenerate(&request);
+    /* Error parser harus ikut terkumpul: grammar melaporkan kesalahan
+     * seperti arah `for`/`rev` yang salah lewat request->error. */
     Error *error = createError(10);
+    Request request = createRequestWithError(tokens, 10, error);
+    Node *node = processGenerate(&request);
+
+    if (error->size > 0) {
+      printf("FAIL | %s (parse error)\n", paths[i]);
+      printErrors(error);
+      failed++;
+      continue;
+    }
 
     if (!node || node->length <= 0 || !hasAstDeclarations(tokens)) {
       printf("FAIL | %s (parse failed)", paths[i]);

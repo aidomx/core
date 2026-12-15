@@ -147,7 +147,10 @@ void buildLoop(IRBuilder *b, Node *node, const AstNode *a) {
           probeName = r0->type == NODE_IDENTIFIER ? r0->identifier.name : r0->string.value;
       }
     }
-    if (probeName) {
+    /* `for i = 0; ...` sudah mendeklarasikan variable di header — init
+     * dieksekusi SETELAH probe, jadi tanpa syarat ini variable user
+     * di-unbind padahal ia menulisnya sendiri. */
+    if (probeName && a->loop.init < 0) {
       absentProbe = irTemp(boolType());
       irEmit(b->block, irProbeAbsent(absentProbe, irGlobal(nullType(), probeName)));
     }
@@ -158,7 +161,6 @@ void buildLoop(IRBuilder *b, Node *node, const AstNode *a) {
    * (menulis slot variable agar counter range membacanya). */
   if (a->loop.init >= 0) buildStatementValue(b, a->loop.init);
 
-  bool isWhile = !isFor && !isRev;
   /* Variable loop hanya "dipakai" bila BODY mereferensikannya — kondisi
    * header di level IR selalu memakai counter internal (slot tidak
    * pernah dibaca per iterasi), jadi walk body saja. Bila body tidak
@@ -181,8 +183,6 @@ void buildLoop(IRBuilder *b, Node *node, const AstNode *a) {
         loopVarName = r->type == NODE_IDENTIFIER ? r->identifier.name : r->string.value;
     }
   }
-  bool usesLoopVar =
-      isWhile || !loopVarName || astUsesIdentifier(b->astRef, a->loop.body, loopVarName);
 
   /* Empty-body peeling (profil: `for i < 100000 {}` = ~97% waktu di
    * execute padahal body kosong): loop dengan body BLOCK TANPA
@@ -212,6 +212,7 @@ void buildLoop(IRBuilder *b, Node *node, const AstNode *a) {
                    b->astRef->ast[a->loop.body].block.length == 0;
   bool countable = (isFor || isRev) && emptyBody && loopVarName &&
                    a->loop.init < 0 && /* init punya efek samping — jangan peel */
+                   a->loop.step < 0 && /* step sendiri = hitungan berbeda */
                    a->loop.condition >= 0 &&
                    b->astRef->ast[a->loop.condition].type == NODE_BINARY;
 
@@ -265,9 +266,9 @@ void buildLoop(IRBuilder *b, Node *node, const AstNode *a) {
   if (isFor || isRev) {
     /* Semantik range-loop Rupa — disetarakan baris-per-baris dengan
      * interpretForLoop / interpretRevLoop:
-     *   - counter INTERNAL (hidden) dikendalikan loop; variable user
-     *     di-sinkronkan ke counter di awal TIAP iterasi, jadi modifikasi
-     *     variable di body tidak memengaruhi jumlah iterasi.
+     *   - counter = variable user itu sendiri. Kondisi dan step membaca
+     *     slot, jadi modifikasi variable di body ikut dihitung
+     *     (`for i = 0; i < 5 { i += 2 }` = 2, 5).
      *   - for: counter mulai 0 (shorthand) atau dari nilai variable saat
      *     ini (eksplisit, dengan aturan current == -1 -> mulai dari bound).
      *   - rev: counter mulai dari nilai variable (shorthand & ident-left)
@@ -344,7 +345,15 @@ void buildLoop(IRBuilder *b, Node *node, const AstNode *a) {
       if (cmpOp == IR_NOP) cmpOp = isFor ? IR_LT : IR_GE;
     }
 
-    IRValue *hidden = irTemp(numberType());
+    /* Counter memakai slot variable bila ada (semantik: body boleh
+     * mengubah counter). `hidden` hanya dipakai saat kondisi loop tidak
+     * berbentuk identifier. */
+    IRValue *hidden = NULL;
+    if (!slot) {
+      hidden = irTemp(numberType());
+      slot = hidden;
+    }
+    IRValue *counter = slot;
 
     if (neg1Select && slot && boundV) {
       /* Interpreter: value = current == -1 ? bound : current (ekspresi
@@ -357,11 +366,10 @@ void buildLoop(IRBuilder *b, Node *node, const AstNode *a) {
       irEmit(b->block, irBranch(isNeg, negBlock, normBlock));
 
       b->block = negBlock;
-      irEmit(b->block, irStore(hidden, boundV));
+      irEmit(b->block, irStore(counter, boundV));
       irEmit(b->block, irJump(mergeBlock));
 
       b->block = normBlock;
-      irEmit(b->block, irStore(hidden, slot));
       irEmit(b->block, irJump(mergeBlock));
 
       b->block = mergeBlock;
@@ -372,46 +380,45 @@ void buildLoop(IRBuilder *b, Node *node, const AstNode *a) {
       IRValue *start = startFrom;
       if (!start && fresh && isRev) start = isShorthand ? irNumber(-1, numberType()) : boundV;
       if (!start) start = irNumber(0, numberType());
-      irEmit(b->block, irStore(hidden, start));
+      irEmit(b->block, irStore(counter, start));
     }
 
     irEmit(b->block, irJump(condBlock));
     b->block = condBlock;
 
     IRValue *cmp = irTemp(boolType());
-    irEmit(b->block, irBinary(cmpOp, cmp, hidden, boundV));
+    irEmit(b->block, irBinary(cmpOp, cmp, counter, boundV));
     irEmit(b->block, irBranch(cmp, bodyBlock, endBlock));
 
     b->block = bodyBlock;
-    /* Sinkronkan variable user ke counter internal di awal iterasi.
-     * Skip saat body/condition tidak mereferensikan variable — bind
-     * per-iterasi percuma (mesin tidak pernah membacanya). */
-    if (slot && usesLoopVar) irEmit(b->block, irStore(slot, hidden));
     buildBlock(b, a->loop.body);
     irEmit(b->block, irJump(stepBlock));
 
+    /* Step membaca nilai counter SAAT ITU, jadi perubahan di body ikut.
+     * Segmen ketiga header (`i += 2`) GANTI increment/decrement bawaan. */
     b->block = stepBlock;
-    IRValue *one = irNumber(1, numberType());
-    IRValue *next = irTemp(numberType());
-    if (isFor) {
-      irEmit(b->block, irBinary(IR_ADD, next, hidden, one));
+    if (a->loop.step >= 0) {
+      buildStatementValue(b, a->loop.step);
     } else {
-      IRValue *neg = irTemp(numberType());
-      irEmit(b->block, irUnary(IR_NEG, neg, one));
-      irEmit(b->block, irBinary(IR_ADD, next, hidden, neg));
+      IRValue *one = irNumber(1, numberType());
+      IRValue *next = irTemp(numberType());
+      if (isFor) {
+        irEmit(b->block, irBinary(IR_ADD, next, counter, one));
+      } else {
+        IRValue *neg = irTemp(numberType());
+        irEmit(b->block, irUnary(IR_NEG, neg, one));
+        irEmit(b->block, irBinary(IR_ADD, next, counter, neg));
+      }
+      irEmit(b->block, irStore(counter, next));
     }
-    irEmit(b->block, irStore(hidden, next));
     irEmit(b->block, irJump(condBlock));
 
     b->block = endBlock;
-    /* Nilai akhir variable user: for -> bound; rev -> counter internal
-     * (nilai pertama yang gagal kondisi; shorthand rev berakhir -1).
-     * Shorthand fresh tidak pernah menyentuh variable (interpreter
-     * semGet gagal -> range false -> loop skip tanpa semSet). */
-    if (slot && !(fresh && isShorthand)) irEmit(b->block, irStore(slot, isFor ? boundV : hidden));
+    /* Nilai akhir = nilai pertama yang gagal kondisi; tidak ada store
+     * tambahan karena counter sudah berupa slot variable. */
 
     /* Unbind binding implisit (design loop) — bersyarat probe awal. */
-    if (absentProbe && slot)
+    if (absentProbe && hidden == NULL)
       irEmit(b->block, irUnbind(slot, absentProbe));
   } else {
     /* while: kondisi umum; tanpa kondisi = loop tanpa henti. */
@@ -547,6 +554,7 @@ static void astIdUseWalk(IdUseCtx *c, int id) {
       break;
     case NODE_LOOP:
       astIdUseWalk(c, a->loop.condition);
+      astIdUseWalk(c, a->loop.step);
       astIdUseWalk(c, a->loop.body);
       break;
     case NODE_FUNCTION_DECL:

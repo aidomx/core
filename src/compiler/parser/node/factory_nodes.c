@@ -208,15 +208,17 @@ int createLoop(Node *root, const char *kind, int condition, int body) {
   n.loop.condition = condition;
   n.loop.body = body;
   n.loop.init = -1;
+  n.loop.step = -1;
   return createAst(root, n);
 }
 
 int createLoopInit(Node *root, const char *kind, int init, int condition,
-                   int body) {
+                   int step, int body) {
   AstNode n = {.type = NODE_LOOP};
   n.loop.kind = gcdup(kind ? kind : "");
   n.loop.init = init;
   n.loop.condition = condition;
+  n.loop.step = step;
   n.loop.body = body;
   n.loop.iterName = NULL;
   return createAst(root, n);
@@ -229,6 +231,7 @@ int createLoopIn(Node *root, const char *iterName, int iterable, int body) {
   n.loop.kind = gcdup("forin");
   n.loop.init = -1;
   n.loop.condition = iterable;
+  n.loop.step = -1;
   n.loop.body = body;
   n.loop.iterName = iterName ? gcdup(iterName) : NULL;
   return createAst(root, n);

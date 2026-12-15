@@ -434,9 +434,9 @@ int run(const char *paths[], int length) {
 
   double profileStart = activeProfile ? profileNow() : 0.0;
   if (!loadCachedFile(index, buffer)) {
-    char *path = gcdup(index);
-    getcwd(path, MAX_PATH_LENGTH);
-    fprintf(stderr, "Message: Cannot read file %s/%s\n", path, index);
+    char cwd[MAX_PATH_LENGTH];
+    if (!getcwd(cwd, sizeof(cwd))) cwd[0] = '\0';
+    fprintf(stderr, "Message: Cannot read file %s/%s\n", cwd, index);
     return 1;
   }
   if (activeProfile) profileAdd(&activeProfile->load, profileStart);

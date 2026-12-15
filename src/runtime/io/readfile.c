@@ -5,9 +5,9 @@ bool readfile(const char *path, Buffer *buffer) {
 
   FILE *file = fopen(path, "rb");
   if (!file) {
-    char *p = gcdup(path);
-    getcwd(p, MAX_PATH_LENGTH);
-    fprintf(stderr, "Error: file %s/%s is not found\n", p, path);
+    char cwd[MAX_PATH_LENGTH];
+    if (!getcwd(cwd, sizeof(cwd))) cwd[0] = '\0';
+    fprintf(stderr, "Error: file %s/%s is not found\n", cwd, path);
     return false;
   }
 

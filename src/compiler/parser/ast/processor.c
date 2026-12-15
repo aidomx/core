@@ -31,6 +31,9 @@ Node *processGenerate(Request *req) {
     int before = p, id = grammarParseStatement(req, &p, req->tokens->length);
     if (id >= 0) {
       addToProgram(req->node, req->programId, id);
+    } else if (id == GRAMMAR_ERROR) {
+      /* Grammar sudah menulis errornya sendiri (mis. arah `for`/`rev`
+       * salah) — jangan tambah "unexpected token" kedua. */
     } else if (req->error) {
       DataToken *bad = &req->tokens->data[before];
       char message[256];

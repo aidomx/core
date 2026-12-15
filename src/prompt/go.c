@@ -775,11 +775,11 @@ static void goBuildDestPath(const GoSpec *spec, char *out, size_t cap) {
   }
   expanded[used] = '\0';
   if (expanded[0] == '/')
-    snprintf(out, cap, "%s", expanded);
+    rupaCopyStr(out, cap, expanded);
   else if (!strcmp(expanded, "."))
-    snprintf(out, cap, "%s", root);
+    rupaCopyStr(out, cap, root);
   else
-    snprintf(out, cap, "%s/%s", root, expanded);
+    rupaCat3(out, cap, root, "/", expanded);
 }
 
 /* Resolve alias_paths: `{root}` → akar project, target relatif → root,
@@ -1124,14 +1124,32 @@ int goCompile(const char *paths[], int length) {
   }
 
   const char *entry = goFindEntry(explicitPath);
+  bool staticSite = false;
   if (!entry) {
-    if (explicitPath) {
-      fprintf(stderr, "rupa go: file not found: %s\n", explicitPath);
-    } else {
-      fprintf(stderr,
-              "rupa go: main.rp not found (expected app/main.rp or main.rp)\n");
+    /* Situs statis (index.html / index.htm / index.php tanpa main.rp):
+     * `rupa go dev` menyajikan file di akar project seperti
+     * `python3 -m http.server`. */
+    static const char *indexNames[] = {"index.html", "index.htm", "index.php"};
+    bool haveIndex = false;
+    for (size_t k = 0; k < sizeof(indexNames) / sizeof(indexNames[0]); k++) {
+      char indexBuf[PATH_MAX + 32];
+      snprintf(indexBuf, sizeof(indexBuf), "%s/%s", goProjectRoot(), indexNames[k]);
+      if (goFileExists(indexBuf)) {
+        haveIndex = true;
+        break;
+      }
     }
-    return 1;
+    if (!explicitPath && opt.mode && !strcmp(opt.mode, "dev") && haveIndex) {
+      staticSite = true;
+    } else {
+      if (explicitPath) {
+        fprintf(stderr, "rupa go: file not found: %s\n", explicitPath);
+      } else {
+        fprintf(stderr,
+                "rupa go: main.rp not found (expected app/main.rp or main.rp)\n");
+      }
+      return 1;
+    }
   }
   opt.path = entry;
 
@@ -1156,7 +1174,8 @@ int goCompile(const char *paths[], int length) {
            opt.target ? opt.target : "-",
            spec.arch ? spec.arch : "-",
            (int)specRelease);
-    printf("rupa go: entry=%s\n", opt.path);
+    printf("rupa go: entry=%s\n",
+           opt.path ? opt.path : "(static index)");
     if (opt.mode) printf("rupa go: mode=%s\n", opt.mode);
     if (!strcmp(opt.target ? opt.target : "", "web"))
       printf("rupa go: domain=%s\n", spec.domain ? spec.domain : "-");
@@ -1210,7 +1229,9 @@ int goCompile(const char *paths[], int length) {
   if (opt.mode && !strcmp(opt.mode, "build")) {
     /* build: emisi statis otomatis dari route serve.rp (app-style).
      * `build.rp` tetap didukung sebagai escape hatch untuk emisi custom;
-     * entry app/main.rp dijalankan sekali bila keduanya tidak ada. */
+     * tanpa keduanya, halaman server default (entry app/main.rp +
+     * app/<path>.rp) di-crawl seperti `rupa go dev`, bukan dijalankan
+     * sekali tanpa menghasilkan apa pun. */
     char buildDest[PATH_MAX * 2];
     goBuildDestPath(&spec, buildDest, sizeof(buildDest));
     const char *buildBase = spec.build.base;
@@ -1241,9 +1262,10 @@ int goCompile(const char *paths[], int length) {
         status = goRunFile(buildBuf, &opt);
       } else {
         if (opt.detail || specRelease)
-          printf("rupa go: build mode — tidak ada serve.rp app/build.rp, "
-                 "menjalankan %s\n", opt.path);
-        status = goRunFile(opt.path, &opt);
+          printf("rupa go: build: server default (tanpa serve.rp/build.rp) "
+                 "→ %s\n", buildDest);
+        status = httpRunDefaultBuild(opt.path, spec.root ? spec.root : ".",
+                                     buildDest, buildBase, NULL, NULL);
       }
     }
   } else if (opt.mode && !strcmp(opt.mode, "dev")) {
@@ -1255,6 +1277,12 @@ int goCompile(const char *paths[], int length) {
      * perubahan di sana ikut ter-watch, opt.path diteruskan sebagai
      * watchExtra meski serve.rp tidak meng-import-nya (watch ekstra
      * yang tak terpakai = tidak berefek, cukup aman). */
+    if (staticSite) {
+      int port = atoi(spec.settings.port ? spec.settings.port : "8000");
+      if (port <= 0 || port > 65535) port = 8000;
+      return httpRunDefaultDev(NULL, spec.root ? spec.root : ".", port,
+                               spec.hot.reload);
+    }
     char serveBuf[PATH_MAX + 32];
     snprintf(serveBuf, sizeof(serveBuf), "%s/serve.rp", goProjectRoot());
     const char *servePath = goFileExists(serveBuf) ? serveBuf : NULL;

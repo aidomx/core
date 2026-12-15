@@ -191,7 +191,19 @@ void fmtLoop(Formatter *f, Node *node, int id) {
   } else {
     fmtStr(f, n->loop.kind);
     fmtSep(f);
+    /* Header `init; condition[; step]` — init dan step ikut ditulis
+     * supaya `rupa fmt` tidak mengubah arti loop. */
+    if (n->loop.init >= 0) {
+      fmtNode(f, node, n->loop.init);
+      fmtStr(f, ";");
+      fmtSep(f);
+    }
     fmtNode(f, node, n->loop.condition);
+    if (n->loop.step >= 0) {
+      fmtStr(f, ";");
+      fmtSep(f);
+      fmtNode(f, node, n->loop.step);
+    }
   }
   fmtSep(f);
   AstNode *body = (n->loop.body >= 0) ? &node->ast[n->loop.body] : NULL;

@@ -106,6 +106,120 @@ static unsigned long long pageHashRes(const char *dir) {
   return sig;
 }
 
+/* Hash metadata semua file .rp di akar project (kecuali dist/data/hidden)
+ * — dipakai untuk invalidasi cache environment halaman saat source berubah. */
+static unsigned long long pageHashRpTree(unsigned long long h, const char *dir) {
+  DIR *d = opendir(dir);
+  if (!d) return h;
+  struct dirent *entry;
+  while ((entry = readdir(d)) != NULL) {
+    if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+    if (entry->d_name[0] == '.') continue;
+    char full[PATH_MAX];
+    int n = snprintf(full, sizeof(full), "%s/%s", dir, entry->d_name);
+    if (n < 0 || n >= (int)sizeof(full)) continue;
+    struct stat st;
+    if (lstat(full, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      if (!strcmp(entry->d_name, "dist") || !strcmp(entry->d_name, "data") ||
+          !strcmp(entry->d_name, "node_modules"))
+        continue;
+      h = pageHashRpTree(h, full);
+    } else if (S_ISREG(st.st_mode)) {
+      size_t flen = strlen(full);
+      if (flen > 3 && !strcmp(full + flen - 3, ".rp"))
+        h = pageHashFile(h, full, &st);
+    }
+  }
+  closedir(d);
+  return h;
+}
+
+/* Cache environment halaman (hasil eksekusi top-level) antar request dev.
+ * Hanya aktif setelah pageDevPrepare(); invalidasi lewat epoch saat source
+ * .rp atau res/ berubah. Handler event disimpan sebagai snapshot karena
+ * registry global di-reset per request. */
+#define PAGE_CACHE_MAX 8
+
+typedef struct {
+  char *marker;
+  char *event;
+  RuntimeValue handler;
+  bool css;
+} PageCachedEvent;
+
+typedef struct {
+  bool used;
+  char path[PATH_MAX];
+  unsigned long long epoch;
+  time_t mtime_sec;
+  long mtime_nsec;
+  long long size;
+  RuntimeEnv *env;
+  bool unsafe_html;
+  PageCachedEvent *events;
+  int event_count;
+  unsigned long long last_use;
+} PageCacheEntry;
+
+static PageCacheEntry g_page_cache[PAGE_CACHE_MAX];
+static unsigned long long g_page_cache_clock = 0;
+static bool g_page_cache_enabled = false;
+static unsigned long long g_page_cache_epoch = 0;
+static unsigned long long g_page_cache_sig = 0;
+
+static void pageCacheDrop(PageCacheEntry *e) {
+  if (!e || !e->used) return;
+  for (int i = 0; i < e->event_count; i++) {
+    free(e->events[i].marker);
+    free(e->events[i].event);
+  }
+  free(e->events);
+  memset(e, 0, sizeof(*e));
+}
+
+static PageCacheEntry *pageCacheFind(const char *path, const struct stat *st) {
+  for (int i = 0; i < PAGE_CACHE_MAX; i++) {
+    PageCacheEntry *e = &g_page_cache[i];
+    if (!e->used) continue;
+    if (strcmp(e->path, path) != 0) continue;
+    if (e->epoch != g_page_cache_epoch) {
+      pageCacheDrop(e);
+      return NULL;
+    }
+    if (e->mtime_sec == st->st_mtime && e->mtime_nsec == pageMtimeNsec(st) &&
+        e->size == (long long)st->st_size) {
+      e->last_use = ++g_page_cache_clock;
+      return e;
+    }
+    pageCacheDrop(e);
+    return NULL;
+  }
+  return NULL;
+}
+
+static PageCacheEntry *pageCacheSlot(const char *path) {
+  PageCacheEntry *victim = NULL;
+  for (int i = 0; i < PAGE_CACHE_MAX; i++) {
+    if (!g_page_cache[i].used) {
+      victim = &g_page_cache[i];
+      break;
+    }
+    if (!victim || g_page_cache[i].last_use < victim->last_use)
+      victim = &g_page_cache[i];
+  }
+  pageCacheDrop(victim);
+  snprintf(victim->path, sizeof(victim->path), "%s", path);
+  victim->epoch = g_page_cache_epoch;
+  victim->used = true;
+  victim->last_use = ++g_page_cache_clock;
+  return victim;
+}
+
+static void pageCacheInvalidateAll(void) {
+  for (int i = 0; i < PAGE_CACHE_MAX; i++) pageCacheDrop(&g_page_cache[i]);
+}
+
 /* Siapkan cache modul untuk satu request dev server default.
  *
  * Modul stdlib yang stabil (`view`, `render`, `resources`, `fs`, …)
@@ -117,6 +231,7 @@ void pageDevPrepare(const char *root) {
   static bool ready = false;
   static char lastRoot[PATH_MAX];
   static unsigned long long lastResSig = 0;
+  static unsigned long long lastRpSig = 0;
 
   char canon[PATH_MAX];
   const char *base = (root && *root) ? root : ".";
@@ -129,13 +244,25 @@ void pageDevPrepare(const char *root) {
   int n = snprintf(resDir, sizeof(resDir), "%s/res", canon);
   unsigned long long resSig =
       (n > 0 && n < (int)sizeof(resDir)) ? pageHashRes(resDir) : 0;
+  unsigned long long rpSig = pageHashRpTree(1469598103934665603ULL, canon);
 
   bool full = !ready || strcmp(canon, lastRoot) != 0 || resSig != lastResSig;
+  bool code_changed = !ready || strcmp(canon, lastRoot) != 0 || rpSig != lastRpSig;
   ready = true;
   lastResSig = resSig;
+  lastRpSig = rpSig;
   snprintf(lastRoot, sizeof(lastRoot), "%s", canon);
 
   moduleCacheResetDev(canon, full);
+
+  g_page_cache_enabled = true;
+  unsigned long long combined = resSig ^ rpSig;
+  if (full || code_changed || combined != g_page_cache_sig) {
+    g_page_cache_sig = combined;
+    g_page_cache_epoch++;
+    pageCacheInvalidateAll();
+    if (g_page_cache_epoch == 0) g_page_cache_epoch = 1;
+  }
 }
 
 /* Route → path file halaman. false bila tidak ada kandidat yang ada. */
@@ -182,7 +309,7 @@ static bool pageResolvePath(const char *route, char *out, size_t cap) {
   struct stat st;
   for (int i = 0; i < count; i++)
     if (stat(candidates[i], &st) == 0 && S_ISREG(st.st_mode)) {
-      snprintf(out, cap, "%s", candidates[i]);
+      rupaCopyStr(out, cap, candidates[i]);
       return true;
     }
   return false;
@@ -398,6 +525,32 @@ static bool pageExecute(const char *path, const char *entry, RuntimeValue req,
   Error *local_error = error ? error : createError(10);
   bool own_error = error == NULL;
 
+  /* Cache hit: environment top-level (main + handler) sudah siap; cukup
+   * pasang req/res baru, pulihkan handler event, lalu panggil entry. */
+  RuntimeEnv *env = NULL;
+  RuntimeValue main_val = valueNull();
+  bool has_main = false;
+  if (g_page_cache_enabled) {
+    struct stat pst;
+    if (stat(path, &pst) == 0 && S_ISREG(pst.st_mode)) {
+      PageCacheEntry *ce = pageCacheFind(path, &pst);
+      if (ce) {
+        env = ce->env;
+        setSourceFilePath(path);
+        resetUnsafeHtmlMode();
+        if (ce->unsafe_html) setUnsafeHtmlMode(true);
+        eventRegistryReset();
+        for (int i = 0; i < ce->event_count; i++)
+          eventRegistryAdd(ce->events[i].marker, ce->events[i].event,
+                           ce->events[i].handler, ce->events[i].css);
+        semSet(env, "req", req);
+        semSet(env, "res", res);
+        has_main = semGet(env, "main", &main_val);
+        goto page_call_entry;
+      }
+    }
+  }
+
   State *state = createGlobalState(1, false);
   if (!state || !state->buffer) {
     if (own_error) local_error = NULL;
@@ -449,7 +602,7 @@ static bool pageExecute(const char *path, const char *entry, RuntimeValue req,
     return false;
   }
 
-  RuntimeEnv *env = semCreateEnv(NULL);
+  env = semCreateEnv(NULL);
   if (!env) {
     if (own_error) local_error = NULL;
     return false;
@@ -469,9 +622,41 @@ static bool pageExecute(const char *path, const char *entry, RuntimeValue req,
     return true; /* halaman ada tetapi error — 500 ditangani pemanggil */
   }
 
-  RuntimeValue main_val = valueNull();
-  bool has_main = semGet(env, "main", &main_val);
+  has_main = semGet(env, "main", &main_val);
 
+  /* Simpan environment halaman untuk request berikutnya (dev cache). */
+  if (g_page_cache_enabled) {
+    struct stat pst;
+    if (stat(path, &pst) == 0 && S_ISREG(pst.st_mode)) {
+      PageCacheEntry *ce = pageCacheSlot(path);
+      ce->mtime_sec = pst.st_mtime;
+      ce->mtime_nsec = pageMtimeNsec(&pst);
+      ce->size = (long long)pst.st_size;
+      ce->env = env;
+      ce->unsafe_html = unsafeHtmlMode();
+      ce->event_count = eventRegistryCount();
+      if (ce->event_count > 0) {
+        ce->events = calloc((size_t)ce->event_count, sizeof(*ce->events));
+        if (!ce->events) {
+          ce->event_count = 0;
+        } else {
+          for (int i = 0; i < ce->event_count; i++) {
+            const char *marker = NULL;
+            const char *event = NULL;
+            RuntimeValue handler = valueNull();
+            bool css = false;
+            if (!eventRegistryGet(i, &marker, &event, &handler, &css)) continue;
+            ce->events[i].marker = strdup(marker ? marker : "");
+            ce->events[i].event = strdup(event ? event : "");
+            ce->events[i].handler = handler;
+            ce->events[i].css = css;
+          }
+        }
+      }
+    }
+  }
+
+page_call_entry:
   if (entry && entry[0]) {
     /* Handler bernama: `Login.handlerSubmit`. Utamakan method pada object
      * `main` (class main), lalu fungsi top-level dengan nama yang sama. */
