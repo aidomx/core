@@ -86,6 +86,15 @@ static bool runnerLooksNumericArg(const char *token) {
   return *p == '\0';
 }
 
+/* Flag compiler C yang boleh diteruskan saat `rupa <file> -o <bin>`. */
+static bool runnerIsCompileFlag(const char *token) {
+  static const char *const flags[] = {"-O0", "-O1", "-O2", "-O3", "-Os", "-Og", "-g"};
+  if (!token) return false;
+  for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++)
+    if (strcmp(token, flags[i]) == 0) return true;
+  return false;
+}
+
 typedef struct {
   char *path;
   char *content;
@@ -383,6 +392,8 @@ int run(const char *paths[], int length) {
 
   const char *index = paths[1];
   const char *output = NULL;
+  char ccFlags[256] = "";
+  bool hasOptFlag = false;
 
   /* Token bukan opsi setelah file = argumen program (RUPA_ARGS). */
   const char *progArgs[length > 0 ? length : 1];
@@ -405,6 +416,17 @@ int run(const char *paths[], int length) {
       i++;
       continue;
     }
+    if (!optionsDone && runnerIsCompileFlag(paths[i])) {
+      size_t used = strlen(ccFlags);
+      int need = snprintf(ccFlags + used, sizeof(ccFlags) - used,
+                          "%s%s", used ? " " : "", paths[i]);
+      if (need < 0 || (size_t)need >= sizeof(ccFlags) - used) {
+        fprintf(stderr, "rupa: too many compiler flags\n");
+        return 1;
+      }
+      if (paths[i][1] == 'O') hasOptFlag = true;
+      continue;
+    }
     if (!optionsDone && paths[i][0] == '-' && !runnerLooksNumericArg(paths[i])) {
       fprintf(stderr, "rupa: unknown option '%s' (lihat: rupa help)\n", paths[i]);
       return 1;
@@ -413,6 +435,18 @@ int run(const char *paths[], int length) {
   }
 
   bool compile = output != NULL;
+  if (!compile && ccFlags[0]) {
+    fprintf(stderr, "rupa: compiler flag '%s' requires -o <output>\n", ccFlags);
+    return 1;
+  }
+  if (compile && !hasOptFlag) {
+    /* Samakan default dengan build satria (O2); -O0 tersedia bila perlu. */
+    char withDefault[256];
+    snprintf(withDefault, sizeof(withDefault), "-O2%s%s",
+             ccFlags[0] ? " " : "", ccFlags);
+    snprintf(ccFlags, sizeof(ccFlags), "%s", withDefault);
+  }
+
   /* Mode compile: argumen program milik binary hasil, bukan proses ini. */
   runnerSetProgramArgs(progArgs, compile ? 0 : progArgc);
 
@@ -563,7 +597,8 @@ int run(const char *paths[], int length) {
 
     if (compile) {
       /* Frontend selesai. Backend compiler hanya menerima IR. */
-      int status = compileIR(cachedIr, node, index, output);
+      int status = compileIRWithFlags(cachedIr, node, index, output,
+                                      ccFlags[0] ? ccFlags : NULL);
       return status;
     }
 

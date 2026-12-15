@@ -4,6 +4,8 @@ Rupa language v1.0
 > usage: rupa <command> [options]
 
 rupa <file.rp>         Run a Rupa script
+rupa <file.rp> -o <bin> [-O0|-O1|-O2|-O3|-Os|-Og|-g]
+                       Compile to native binary via C (default -O2)
 rupa -e <code>         Execute code
 rupa -                 Execute code from stdin (heredoc/pipe)
 rupa -e --             Alias of `rupa -` (stdin)
@@ -42,6 +44,8 @@ rupa -l                Same as rupa list
 ---compiler
 Compiler commands
 
+rupa <file.rp> -o <bin> [-O0|-O1|-O2|-O3|-Os|-Og|-g]
+                       Compile to native binary via C (default -O2)
 rupa ast <file.rp>     Show AST
 rupa ir <file.rp>      Show IR
 rupa irexec <file.rp>  Execute IR
@@ -78,12 +82,13 @@ rupa test [category]       Run category tests
 rupa test <category> <n,n> Run selected files by listed number
 rupa -lt [category]       List test files (per category, or one category)
 
-Categories: syntax, ast, ir, irexec, exec, semantic, stress, fmt, codegen
+Categories: syntax, ast, ir, irexec, exec, repl, semantic, stress, fmt, codegen
 
 Examples:
   rupa test                    Run tests/syntax/*.rp
   rupa test ast                Run tests/ast/*.rp
   rupa test exec               Run tests/execution/*.rp
+  rupa test repl               Run tests/repl/*.rp
   rupa test stress             Run tests/stress/*.rp
   rupa test syntax 1,2         Run selected files by listed number
   rupa -lt                     List each category with its own numbering

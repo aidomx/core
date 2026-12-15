@@ -1096,7 +1096,7 @@ static const char *codegenRoot(void) {
 #endif
 }
 
-static int runCC(const char *sourceC, const char *output) {
+static int runCC(const char *sourceC, const char *output, const char *ccFlags) {
   const char *root = codegenRoot();
   if (!root) {
     fprintf(stderr,
@@ -1120,15 +1120,16 @@ static int runCC(const char *sourceC, const char *output) {
 
   const char *cc = getenv("CC");
   if (!cc || !*cc) cc = "cc";
+  const char *flags = (ccFlags && *ccFlags) ? ccFlags : "-O2";
   char qSource[1200], qLib[4400], qLibB[4400], qOutput[1200], cmd[8192];
   shellQuote(qSource, sizeof(qSource), sourceC);
   shellQuote(qLib, sizeof(qLib), lib);
   shellQuote(qLibB, sizeof(qLibB), libB);
   shellQuote(qOutput, sizeof(qOutput), output);
   int n = snprintf(cmd, sizeof(cmd),
-                   "%s -std=gnu11 %s %s %s -Wl,--start-group %s %s -Wl,--end-group "
+                   "%s -std=gnu11 %s %s %s %s -Wl,--start-group %s %s -Wl,--end-group "
                    "-lm -lpthread -lssl -lcrypto -lsqlite3 -o %s",
-                   cc, inc, incDot, qSource, qLib, qLibB, qOutput);
+                   cc, flags, inc, incDot, qSource, qLib, qLibB, qOutput);
   /* baris command yang terpotong jadi command salah — gagalkan build */
   if (n < 0 || n >= (int)sizeof(cmd)) return 1;
   return system(cmd) == 0 ? 0 : 1;
@@ -1136,6 +1137,11 @@ static int runCC(const char *sourceC, const char *output) {
 
 int compileIR(IRModule *ir, Node *ast, const char *sourcePath,
               const char *output) {
+  return compileIRWithFlags(ir, ast, sourcePath, output, NULL);
+}
+
+int compileIRWithFlags(IRModule *ir, Node *ast, const char *sourcePath,
+                       const char *output, const char *ccFlags) {
   if (!ir || !output || !*output) {
     fprintf(stderr, "rupa: compile: IR and output are required\n");
     return 1;
@@ -1145,7 +1151,7 @@ int compileIR(IRModule *ir, Node *ast, const char *sourcePath,
   snprintf(tmp, sizeof(tmp), "%s.rupa.gen.c", output);
 
   int rc = generateC(ir, ast, sourcePath, tmp);
-  if (rc == 0) rc = runCC(tmp, output);
+  if (rc == 0) rc = runCC(tmp, output, ccFlags);
 
   remove(tmp);
   return rc;
