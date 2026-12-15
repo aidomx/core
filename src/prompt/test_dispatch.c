@@ -14,6 +14,7 @@
  *   rupa test ast --select 1        → filter dari tests/ast
  *   rupa test --path ast --select 1 → sama dengan di atas (urutan bebas)
  *   rupa test exec                  → tests/execution (--test-exec)
+ *   rupa test repl                  → tests/repl (--test-repl)
  *   rupa test fmt                   → source vs hasil formatter
  *
  * Kategori yang dikenali: syntax, ast, ir, irexec, exec, semantics,
@@ -28,7 +29,7 @@ static const struct {
   {"syntax", "syntax", "syntax"},       {"ast", "ast", "ast"},
   {"ir", "syntax", "ir"},               {"irexec", "syntax", "irexec"},
   {"exec", "execution", "exec"},         {"semantic", "semantics", "semantic"},
-  {"stress", "stress", "stress"},         {"repl", "execution", "repl"},
+  {"stress", "stress", "stress"},         {"repl", "repl", "repl"},
   {"fmt", "formatter", "fmt"},           {"codegen", "codegen", "codegen"},
 };
 
@@ -69,7 +70,7 @@ static int testCollectPaths(const char *dir, const char *keyword, FmtPathList *l
   if (fmtCollectRp(root, list) != 0) return 1;
   qsort(list->items, (size_t)list->count, sizeof(*list->items), fmtPathCmp);
 
-  /* Filter kata kunci (substring match, mis. "repl" di folder execution). */
+  /* Filter kata kunci (substring match, mis. "const" di folder syntax). */
   if (keyword && *keyword) {
     int kept = 0;
     for (int i = 0; i < list->count; i++) {

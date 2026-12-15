@@ -23,17 +23,6 @@ void testExec(const char *paths[], int length) {
   printf("> Execution tests\n");
 
   for (int i = 0; i < length; i++) {
-    /* Skip repl_*.rp files — they require shared env across lines
-     * and must be run with --test-repl, not --test-exec. */
-    {
-      const char *base = strrchr(paths[i], '/');
-      base = base ? base + 1 : paths[i];
-      if (strncmp(base, "repl_", 5) == 0) {
-        printf("SKIP | %s (use --test-repl)\n", paths[i]);
-        continue;
-      }
-    }
-
     if (state->repl) clearReplState(state->repl);
     clearInput(state->input);
     clearStateToken(state->tokens);
