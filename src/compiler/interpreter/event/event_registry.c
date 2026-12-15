@@ -14,6 +14,7 @@ typedef struct {
   char *marker;
   char *event;
   RuntimeValue handler;
+  bool css;
 } EventEntry;
 
 static EventEntry *g_events = NULL;
@@ -31,18 +32,20 @@ void eventRegistryReset(void) {
   g_capacity = 0;
 }
 
-static int eventFind(const char *marker, const char *event) {
+static int eventFind(const char *marker, const char *event, bool css) {
   for (int i = 0; i < g_count; i++) {
-    if (!strcmp(g_events[i].marker, marker) && !strcmp(g_events[i].event, event))
+    if (g_events[i].css == css && !strcmp(g_events[i].marker, marker) &&
+        !strcmp(g_events[i].event, event))
       return i;
   }
   return -1;
 }
 
-bool eventRegistryAdd(const char *marker, const char *event, RuntimeValue handler) {
+bool eventRegistryAdd(const char *marker, const char *event, RuntimeValue handler,
+                      bool css) {
   if (!marker || !marker[0] || !event || !event[0]) return false;
 
-  int existing = eventFind(marker, event);
+  int existing = eventFind(marker, event, css);
   if (existing >= 0) {
     g_events[existing].handler = handler;
     return true;
@@ -67,6 +70,7 @@ bool eventRegistryAdd(const char *marker, const char *event, RuntimeValue handle
   g_events[g_count].marker = markerCopy;
   g_events[g_count].event = eventCopy;
   g_events[g_count].handler = handler;
+  g_events[g_count].css = css;
   g_count++;
   return true;
 }
@@ -74,10 +78,11 @@ bool eventRegistryAdd(const char *marker, const char *event, RuntimeValue handle
 int eventRegistryCount(void) { return g_count; }
 
 bool eventRegistryGet(int index, const char **marker, const char **event,
-                      RuntimeValue *handler) {
+                      RuntimeValue *handler, bool *css) {
   if (index < 0 || index >= g_count) return false;
   if (marker) *marker = g_events[index].marker;
   if (event) *event = g_events[index].event;
   if (handler) *handler = g_events[index].handler;
+  if (css) *css = g_events[index].css;
   return true;
 }

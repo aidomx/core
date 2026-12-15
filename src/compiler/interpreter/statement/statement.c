@@ -69,7 +69,16 @@ static void interpretEventMarker(Node *n, AstNode *a, RuntimeEnv *e, Error *x) {
   memcpy(name, event, eventLength);
   name[eventLength] = '\0';
 
-  eventRegistryAdd(colon + 1, name, fn.value);
+  /* Sentinel `=` dari grammar menandai target berkutip = selector CSS. */
+  const char *target = colon + 1;
+  bool css = false;
+  if (target[0] == '=') {
+    css = true;
+    target++;
+  }
+  if (!target[0]) return;
+
+  eventRegistryAdd(target, name, fn.value, css);
 }
 
 InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
