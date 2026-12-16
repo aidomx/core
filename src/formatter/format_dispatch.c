@@ -62,6 +62,9 @@ void fmtNode(Formatter *f, Node *node, int id) {
   case NODE_RETURN:
     fmtReturn(f, node, id);
     break;
+  case NODE_YIELD:
+    fmtYield(f, node, id);
+    break;
   case NODE_THEN:
     fmtThen(f, node, id);
     break;
@@ -79,6 +82,12 @@ void fmtNode(Formatter *f, Node *node, int id) {
     break;
   case NODE_IF:
     fmtIf(f, node, id);
+    break;
+  case NODE_TRY:
+    fmtTry(f, node, id);
+    break;
+  case NODE_DESTRUCTURE:
+    fmtDestructure(f, node, id);
     break;
   case NODE_LOOP:
     fmtLoop(f, node, id);

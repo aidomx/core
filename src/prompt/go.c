@@ -70,6 +70,8 @@ typedef struct GoSettings {
   char *dbname;
   char *dbuser;
   char *dbpass;
+  /* Kunci rahasia aplikasi (mis. session): .spec.settings.secretKey. */
+  char *secretKey;
 } GoSettings;
 
 typedef struct GoBuild {
@@ -246,6 +248,7 @@ static void goSpecApply(GoSpec *c, const char *section, const char *subsection,
       else if (!strcmp(key, "dbname")) c->settings.dbname = gcstrdup(value);
       else if (!strcmp(key, "dbuser")) c->settings.dbuser = gcstrdup(value);
       else if (!strcmp(key, "dbpass")) c->settings.dbpass = gcstrdup(value);
+      else if (!strcmp(key, "secretKey")) c->settings.secretKey = gcstrdup(value);
       else if (!strcmp(key, "vps"))
         goSettingsAddVps(c, value); /* "- vps: ssh@host" — nilai di header */
     } else if (!strcmp(subsection, "vps")) {
@@ -292,6 +295,7 @@ static GoSpec goSpecDefaults(void) {
   c.settings.dbname = gcstrdup("app");
   c.settings.dbuser = gcstrdup("-");
   c.settings.dbpass = gcstrdup("-");
+  c.settings.secretKey = NULL;
   /* Tanpa hot.list, runner memakai default serve.rp + entry main.rp. */
   c.hot.reload = true;
   return c;
@@ -1222,8 +1226,8 @@ int goCompile(const char *paths[], int length) {
   specModuleProvide(specModuleBuild(
       spec.settings.host, spec.settings.port, spec.settings.protocol,
       spec.settings.dbhost, spec.settings.dbport, spec.settings.dbname,
-      spec.settings.dbuser, spec.domain, spec.root, spec.viewEngine,
-      specBuildDest, spec.build.base));
+      spec.settings.dbuser, spec.settings.secretKey, spec.domain, spec.root,
+      spec.viewEngine, specBuildDest, spec.build.base));
 
   int status = 0;
   if (opt.mode && !strcmp(opt.mode, "build")) {

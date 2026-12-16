@@ -65,8 +65,7 @@ static bool cmdLoadText(char *buf, size_t n) {
 }
 
 /* Cari section ---<name> ... ---end<name> di text. */
-static bool cmdExtractSection(char *text, const char *name, const char **out,
-                              size_t *outLen) {
+static bool cmdExtractSection(char *text, const char *name, const char **out, size_t *outLen) {
   char *p = text;
   char *start = NULL;
   bool open = false;
@@ -118,8 +117,7 @@ bool helpShowSection(const char *name) {
 }
 
 void welcomeMessage() {
-  printf("Welcome to Rupa ");
-  printf("Rupa v%s", RUPA_VERSION);
+  printf("Welcome to Rupa v%s", RUPA_VERSION);
   printf("\nPlease .help for more information.\n");
 }
 

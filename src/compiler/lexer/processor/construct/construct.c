@@ -125,6 +125,45 @@ int findUnsafeHtmlPragma(const char *s, int end) {
   return -1;
 }
 
+/* Deteksi `{ ... } =` di awal statement (object destructuring).
+ * Tanpa ini lexer menganggap `{` sebagai block, lalu `x: p` di dalamnya
+ * dimakan sebagai anotasi tipe (identifier x + safetyType p) sehingga
+ * rename key:variabel tidak pernah sampai ke parser. */
+static bool looksLikeObjectDestructure(const char *s, int open, int end) {
+  if (!s || open < 0 || open >= end || s[open] != '{') return false;
+  int depth = 0;
+  int i = open;
+  for (; i < end; i++) {
+    char c = s[i];
+    if (c == '\'' || c == '"' || c == '`') {
+      char quote = c;
+      i++;
+      while (i < end && s[i] != quote) {
+        if (s[i] == '\\' && i + 1 < end) i++;
+        i++;
+      }
+      if (i >= end) return false;
+      continue;
+    }
+    if (c == '{' || c == '[' || c == '(') depth++;
+    else if (c == '}' || c == ']' || c == ')') {
+      depth--;
+      if (depth == 0) {
+        if (c != '}') return false;
+        i++;
+        break;
+      }
+      if (depth < 0) return false;
+    }
+  }
+  if (depth != 0) return false;
+  while (i < end && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+  if (i >= end || s[i] != '=') return false;
+  /* Bukan `==` / `=>`. */
+  if (i + 1 < end && (s[i + 1] == '=' || s[i + 1] == '>')) return false;
+  return true;
+}
+
 int processConstruct(State *state, int start, int end, bool *waiting) {
   if (!state || !state->input || !state->tokens || !waiting) return -1;
 
@@ -494,6 +533,7 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
        * type-annotation/single-statement colon instead of a property
        * separator, and fail outright on non-word values like strings. */
       bool wasExpectingValue = expectValue;
+      bool destructurePattern = c == '{' && looksLikeObjectDestructure(s, p, end);
       if (processDelimiter(state, p, end, &next, &brace, &bracket, &paren, &expectValue) < 0)
         return -1;
       if (ctx) {
@@ -516,9 +556,11 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
            * properti `a: 1` multiline dibaca sebagai ANNOTATION statement
            * terpisah (bug: `o.set({\n a: 1\n})` hilang). Juga set saat
            * `wasExpectingValue` (value position) apapun delimiter luar. */
-          ctx->objectDepth = (previous == ASSIGN || wasExpectingValue || paren > 0 || bracket > 0)
-                                 ? brace
-                                 : ctx->objectDepth;
+          ctx->objectDepth =
+              (previous == ASSIGN || wasExpectingValue || paren > 0 || bracket > 0 ||
+               destructurePattern)
+                  ? brace
+                  : ctx->objectDepth;
           if (ctx->inStruct) state->input->flags->isStructDecl = true;
         } else if (c == ':') {
           /* A colon inside an object is a property separator, not a

@@ -174,5 +174,7 @@ int grammarParseArrowFunction(Request *r, int a, int b) {
   if (body < 0)
     return GRAMMAR_NO_MATCH;
 
-  return createFunctionDeclFull(r->node, -1, ps, pcs, n, body, -1, false);
+  int fid = createFunctionDeclFull(r->node, -1, ps, pcs, n, body, -1, false);
+  if (fid >= 0) r->node->ast[fid].function.hasYield = grammarNodeHasYield(r->node, body);
+  return fid;
 }

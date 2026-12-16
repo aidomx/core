@@ -202,6 +202,41 @@ int createIf(Node *root, int condition, int thenBlock, int elseBlock, bool isBlo
   return createAst(root, n);
 }
 
+int createTry(Node *root, int body, const char *errorVar, int handler) {
+  AstNode n = {.type = NODE_TRY};
+  n.asTry.body = body;
+  n.asTry.handler = handler;
+  n.asTry.errorVar = errorVar ? gcdup(errorVar) : NULL;
+  return createAst(root, n);
+}
+
+int createYield(Node *root, int expression) {
+  AstNode n = {.type = NODE_YIELD};
+  n.asYield.expression = expression;
+  return createAst(root, n);
+}
+
+int createDestructure(Node *root, bool isObject, bool isConst, bool isPub, int value,
+                      struct AstDestructureEntry *entries, int length) {
+  AstNode n = {.type = NODE_DESTRUCTURE};
+  n.asDestructure.isObject = isObject;
+  n.asDestructure.isConst = isConst;
+  n.asDestructure.isPub = isPub;
+  n.asDestructure.value = value;
+  n.asDestructure.length = length;
+  if (entries && length > 0) {
+    n.asDestructure.entries = gccalloc((size_t)length, sizeof(*entries));
+    if (!n.asDestructure.entries) return -1;
+    for (int i = 0; i < length; i++) {
+      n.asDestructure.entries[i].key = entries[i].key ? gcdup(entries[i].key) : NULL;
+      n.asDestructure.entries[i].name = entries[i].name ? gcdup(entries[i].name) : NULL;
+      n.asDestructure.entries[i].index = entries[i].index;
+      n.asDestructure.entries[i].rest = entries[i].rest;
+    }
+  }
+  return createAst(root, n);
+}
+
 int createLoop(Node *root, const char *kind, int condition, int body) {
   AstNode n = {.type = NODE_LOOP};
   n.loop.kind = gcdup(kind ? kind : "");

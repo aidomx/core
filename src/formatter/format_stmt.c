@@ -77,6 +77,10 @@ int fmtNodeEndLine(Node *node, int id) {
   case NODE_LOOP:
     if (n->loop.body >= 0) end = fmtNodeEndLine(node, n->loop.body);
     break;
+  case NODE_TRY:
+    if (n->asTry.handler >= 0) end = fmtNodeEndLine(node, n->asTry.handler);
+    else if (n->asTry.body >= 0) end = fmtNodeEndLine(node, n->asTry.body);
+    break;
   default:
     break;
   }
@@ -115,6 +119,47 @@ void fmtBlock(Formatter *f, Node *node, int id) {
   }
   f->indent--;
   fmtStr(f, "}");
+}
+
+void fmtDestructure(Formatter *f, Node *node, int id) {
+  AstNode *n = &node->ast[id];
+  if (n->asDestructure.isConst) fmtStr(f, "const ");
+  if (n->asDestructure.isPub) fmtStr(f, "pub ");
+  bool isObject = n->asDestructure.isObject;
+  fmtChar(f, isObject ? '{' : '[');
+  for (int i = 0; i < n->asDestructure.length; i++) {
+    struct AstDestructureEntry *e = &n->asDestructure.entries[i];
+    if (i > 0) fmtStr(f, ", ");
+    if (e->rest) fmtStr(f, "...");
+    if (isObject) {
+      fmtStr(f, e->key ? e->key : "");
+      if (e->name && e->key && strcmp(e->name, e->key)) {
+        fmtStr(f, ": ");
+        fmtStr(f, e->name);
+      }
+    } else {
+      fmtStr(f, e->name ? e->name : "");
+    }
+  }
+  fmtChar(f, isObject ? '}' : ']');
+  fmtStr(f, " = ");
+  fmtNode(f, node, n->asDestructure.value);
+}
+
+void fmtTry(Formatter *f, Node *node, int id) {
+  AstNode *n = &node->ast[id];
+  fmtStr(f, "try ");
+  if (n->asTry.body >= 0) fmtNode(f, node, n->asTry.body);
+  if (n->asTry.handler >= 0) {
+    fmtStr(f, " catch");
+    if (n->asTry.errorVar) {
+      fmtStr(f, "(");
+      fmtStr(f, n->asTry.errorVar);
+      fmtStr(f, ")");
+    }
+    fmtStr(f, " ");
+    fmtNode(f, node, n->asTry.handler);
+  }
 }
 
 void fmtIf(Formatter *f, Node *node, int id) {

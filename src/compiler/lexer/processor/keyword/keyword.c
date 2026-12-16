@@ -46,6 +46,12 @@ static const char *keyword_name(KeywordType type) {
     return "case";
   case KEYWORD_DEFAULT:
     return "default";
+  case KEYWORD_TRY:
+    return "try";
+  case KEYWORD_CATCH:
+    return "catch";
+  case KEYWORD_YIELD:
+    return "yield";
   default:
     return NULL;
   }
@@ -117,6 +123,9 @@ int processKeyword(State *state, KeywordType type, int start, int next, int end,
     break;
   case KEYWORD_BREAK:
   case KEYWORD_CONTINUE:
+  case KEYWORD_TRY:
+  case KEYWORD_CATCH:
+  case KEYWORD_YIELD:
     break;
   default:
     break;
@@ -144,6 +153,8 @@ int processKeyword(State *state, KeywordType type, int start, int next, int end,
     case KEYWORD_ASYNC:
     case KEYWORD_AWAIT:
     case KEYWORD_CASE:
+    case KEYWORD_TRY:
+    case KEYWORD_CATCH:
       *waiting = true;
       return next;
     case KEYWORD_ELSE:

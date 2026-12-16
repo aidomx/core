@@ -247,6 +247,15 @@ void fmtReturn(Formatter *f, Node *node, int id) {
   }
 }
 
+void fmtYield(Formatter *f, Node *node, int id) {
+  AstNode *n = &node->ast[id];
+  fmtStr(f, "yield");
+  if (n->asYield.expression >= 0) {
+    fmtSep(f);
+    fmtNode(f, node, n->asYield.expression);
+  }
+}
+
 void fmtThen(Formatter *f, Node *node, int id) {
   AstNode *n = &node->ast[id];
   fmtNode(f, node, n->then.condition);

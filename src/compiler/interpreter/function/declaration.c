@@ -71,6 +71,7 @@ InterpreterResult interpretFunction(Node *node, AstNode *ast, RuntimeEnv *env, E
   function->paramLength = ast->function.paramLength;
   function->body = ast->function.body;
   function->returnType = ast->function.returnType;
+  function->hasYield = ast->function.hasYield;
   function->closure = env;
 
   if (function->name >= 0 && function->name < node->length) {

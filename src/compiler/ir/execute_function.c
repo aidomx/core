@@ -112,6 +112,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
             rf->paramLength = an->function.paramLength;
             rf->body = an->function.body;
             rf->returnType = an->function.returnType;
+            rf->hasYield = an->function.hasYield;
             rf->closure = frame.env;
             machineSetFast(&frame, i->data.store.target, valueFunction(rf));
             break;

@@ -553,8 +553,11 @@ InterpreterResult interpretNode(Node *n, int id, RuntimeEnv *e, Error *x) {
   case NODE_ANNOTATION:
   case NODE_PRINT:
   case NODE_RETURN:
+  case NODE_YIELD:
   case NODE_BLOCK:
   case NODE_IF:
+  case NODE_TRY:
+  case NODE_DESTRUCTURE:
   case NODE_BREAK:
   case NODE_CONTINUE:
   case NODE_FUNCTION_DECL:

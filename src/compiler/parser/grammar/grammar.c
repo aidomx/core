@@ -110,10 +110,12 @@ int grammarParseStatementBody(Request *r, int a, int b, int limit, int *pos) {
       return id;
     }
     if ((id = grammarParseReturnKeyword(r, a, b, pos)) != GRAMMAR_NO_MATCH) return id;
+    if ((id = grammarParseYieldKeyword(r, a, b, pos)) != GRAMMAR_NO_MATCH) return id;
     if ((id = grammarParseControl(r, a, b, pos)) != GRAMMAR_NO_MATCH) return id;
     if ((id = grammarParsePrint(r, a, b, pos)) != GRAMMAR_NO_MATCH) return id;
     if ((id = grammarParseCase(r, a, b, limit, pos)) != GRAMMAR_NO_MATCH) return id;
     if ((id = grammarParseIf(r, a, b, limit, pos)) != GRAMMAR_NO_MATCH) return id;
+    if ((id = grammarParseTry(r, a, b, limit, pos)) != GRAMMAR_NO_MATCH) return id;
     if ((id = grammarParseLoop(r, a, b, limit, pos)) != GRAMMAR_NO_MATCH) return id;
     if ((id = grammarParseEnum(r, a, b, limit, pos)) != GRAMMAR_NO_MATCH) return id;
     if ((id = grammarParseModule(r, a, b, limit, pos)) != GRAMMAR_NO_MATCH) return id;

@@ -23,6 +23,9 @@ const char *keywordList[] = {
     "await",    // tunggu hasil asynchronous
     "case",     // pilih pattern berdasarkan subject
     "default",  // default case dalam case statement
+    "try",      // try { ... } catch(error) { ... }
+    "catch",    // penangkap error try
+    "yield",    // yield expr — generator gula array
     NULL        // Penanda akhir daftar
 };
 
@@ -51,6 +54,9 @@ KeywordType keywordType[] = {
     KEYWORD_AWAIT,     // await
     KEYWORD_CASE,      // case
     KEYWORD_DEFAULT,   // default
+    KEYWORD_TRY,       // try
+    KEYWORD_CATCH,     // catch
+    KEYWORD_YIELD,     // yield
     KEYWORD_NULL       // sentinel
 };
 

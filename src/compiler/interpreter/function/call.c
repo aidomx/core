@@ -288,6 +288,12 @@ static InterpreterResult arrayBuiltinCall(Node *node, AstNode *ast, RuntimeEnv *
   return ret;
 }
 
+static RuntimeValue yieldedArray(RuntimeEnv *local) {
+  RuntimeValue arr = valueNull();
+  if (semGet(local, "__yield_values__", &arr) && arr.type == VALUE_ARRAY) return arr;
+  return valueArray(NULL, 0);
+}
+
 InterpreterResult interpretCall(Node *node, AstNode *ast, RuntimeEnv *env, Error *error) {
   if (!node || !ast || ast->type != NODE_CALL) return resultNormal(valueNull());
 
@@ -518,6 +524,8 @@ InterpreterResult interpretCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
     }
     return resultNormal(result.value);
   }
+  if (function->hasYield && result.flow == FLOW_NORMAL)
+    return resultNormal(yieldedArray(local));
   /* Fall-through tanpa `return`: fungsi `: promise` tetap menghasilkan
    * handle SUCCESS (data null), sejajar jalur IR. */
   if (result.flow == FLOW_NORMAL && function->returnType >= 0 &&
@@ -579,6 +587,7 @@ InterpreterResult interpretCallValue(RuntimeValue fn, RuntimeValue *args, int ar
     int errAfter = error ? error->size : 0;
     RuntimeValue out = result.flow == FLOW_RETURN ? result.value : valueNull();
     if (result.flow != FLOW_RETURN && result.flow == FLOW_ERROR) return result;
+    if (function->hasYield && result.flow == FLOW_NORMAL) out = yieldedArray(local);
     /* `: promise` — bungkus hasil (termasuk fall-through) jadi handle. */
     if (function->returnType >= 0 && function->returnType < function->node->length) {
       char typeName[256];

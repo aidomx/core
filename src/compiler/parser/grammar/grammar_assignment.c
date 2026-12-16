@@ -79,6 +79,86 @@ int grammarParseAssignment(Request *r, int a, int b, int *pos) {
     }
   }
 
+  /* Destructuring: `[a, b] = expr` atau `{name, age} = expr`.
+   * Pola harus berupa satu bracket/brace seimbang yang diikuti `=`.
+   * Array: entry berurutan posisional. Object: `{key}` (nama sama) atau
+   * `{key: var}` (rename). `...rest` hanya boleh di akhir pola. */
+  if (t->data[a].type == LBLOCK || t->data[a].type == LBRACE) {
+    bool isObject = t->data[a].type == LBRACE;
+    TokenType closeType = isObject ? RBRACE : RBLOCK;
+    int close = grammarMatchClose(t, a, assignPos, t->data[a].type, closeType);
+    int after = close + 1;
+    while (after < assignPos && grammarIsWhitespace(t, after)) after++;
+    if (close > a && after == assignPos) {
+      struct AstDestructureEntry *entries = NULL;
+      int n = 0;
+      bool ok = true;
+      int i = a + 1;
+      while (i < close && ok) {
+        while (i < close && (grammarIsWhitespace(t, i) || t->data[i].type == COMMA)) i++;
+        if (i >= close) break;
+        bool rest = false;
+        if (t->data[i].type == ELLIPSIS) {
+          rest = true;
+          i++;
+          while (i < close && grammarIsWhitespace(t, i)) i++;
+        }
+        if (i >= close ||
+            (t->data[i].type != IDENTIFIER && t->data[i].type != LITERAL_ID)) {
+          ok = false;
+          break;
+        }
+        const char *first = t->data[i].value;
+        i++;
+        while (i < close && grammarIsWhitespace(t, i)) i++;
+        const char *key = NULL;
+        const char *name = first;
+        if (isObject) {
+          key = first;
+          if (i < close && t->data[i].type == COLON) {
+            i++;
+            while (i < close && grammarIsWhitespace(t, i)) i++;
+            if (i >= close ||
+                (t->data[i].type != IDENTIFIER && t->data[i].type != LITERAL_ID)) {
+              ok = false;
+              break;
+            }
+            name = t->data[i].value;
+            i++;
+          }
+        }
+        int index = isObject ? -1 : n;
+        entries = gcrealloc(entries, sizeof(*entries) * (n + 1));
+        entries[n++] = (struct AstDestructureEntry){.key = key,
+                                                    .name = name,
+                                                    .index = index,
+                                                    .rest = rest};
+        while (i < close && grammarIsWhitespace(t, i)) i++;
+        if (rest) {
+          /* rest harus entry terakhir. */
+          if (i < close) {
+            ok = false;
+            break;
+          }
+          break;
+        }
+        if (i < close) {
+          if (t->data[i].type != COMMA) {
+            ok = false;
+            break;
+          }
+          i++;
+        }
+      }
+      if (!ok || n == 0) return -1;
+      int rr = grammarParseExpr(r, assignPos + 1, b);
+      if (rr < 0) return -1;
+      *pos = b;
+      int id = createDestructure(r->node, isObject, isConst, isPub, rr, entries, n);
+      return id >= 0 ? id : -1;
+    }
+  }
+
   int rr = grammarParseExpr(r, assignPos + 1, b);
   if (rr < 0) return -1;
 

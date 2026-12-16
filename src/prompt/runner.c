@@ -45,6 +45,30 @@ void runnerBindArgs(RuntimeEnv *env) {
   semSet(env, "RUPA_ARGS", valueArray(items, g_program_argc));
 }
 
+/* Posisi (offset di source) delimiter pembuka terakhir yang belum ditutup,
+ * atau -1 bila tidak ada. Dipakai agar error "incomplete input" menunjuk
+ * baris blok yang belum ditutup, bukan EOF. */
+static int runnerLastUnmatchedOpen(Token *tokens) {
+  if (!tokens || !tokens->data) return -1;
+  int stackPos[1024];
+  unsigned char stackType[1024];
+  int depth = 0;
+  for (int i = 0; i < tokens->length; i++) {
+    TokenType t = tokens->data[i].type;
+    if (t == LBRACE || t == LBLOCK || t == LPAREN) {
+      if (depth < 1024) {
+        stackPos[depth] = tokens->data[i].row;
+        stackType[depth] = (unsigned char)t;
+        depth++;
+      }
+    } else if (t == RBRACE || t == RBLOCK || t == RPAREN) {
+      TokenType want = (t == RBRACE) ? LBRACE : (t == RBLOCK) ? LBLOCK : LPAREN;
+      if (depth > 0 && stackType[depth - 1] == (unsigned char)want) depth--;
+    }
+  }
+  return depth > 0 ? stackPos[depth - 1] : -1;
+}
+
 /* Apakah program punya `class main`? Class main adalah entry point (sama
  * seperti function main), tetapi jalur IR hanya mengenal function main.
  * Runner memakai jalur AST interpreter untuk kasus ini agar construct()
@@ -499,15 +523,21 @@ int run(const char *paths[], int length) {
     Token *tokens = state->tokens;
 
     if (!tokens || tokens->length == 0 || (flags && flags->isWaiting)) {
-      if (!state->error || state->error->size == 0)
+      if (!state->error || state->error->size == 0) {
+        int pos = state->input->cursor;
+        if (flags && flags->isWaiting) {
+          int openPos = runnerLastUnmatchedOpen(tokens);
+          if (openPos >= 0) pos = openPos;
+        }
         addSourceErrorAt(
           state->error,
           "LexerError",
           "incomplete or invalid input",
           state->input->content,
-          state->input->cursor,
+          pos,
           ERR_UNEXPECTED_EOF
         );
+      }
 
       printErrors(state->error);
       return 1;

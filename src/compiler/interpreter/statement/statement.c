@@ -81,6 +81,54 @@ static void interpretEventMarker(Node *n, AstNode *a, RuntimeEnv *e, Error *x) {
   eventRegistryAdd(target, name, fn.value, css);
 }
 
+/* ==================== Destructuring helpers ==================== */
+
+static RuntimeValue destructureRestArray(RuntimeValue src, int start) {
+  if (src.type != VALUE_ARRAY) return valueArray(NULL, 0);
+  int total = src.as.array.length;
+  if (start < 0) start = 0;
+  int len = total - start;
+  if (len < 0) len = 0;
+  RuntimeValue *items = len ? gccalloc((size_t)len, sizeof(*items)) : NULL;
+  if (len && !items) return valueNull();
+  for (int i = 0; i < len; i++) items[i] = src.as.array.items[start + i];
+  return valueArray(items, len);
+}
+
+static bool destructureKeyUsed(const struct AstDestructureEntry *entries, int count,
+                               const char *key) {
+  if (!entries || !key) return false;
+  for (int i = 0; i < count; i++) {
+    if (entries[i].rest || !entries[i].key) continue;
+    if (!strcmp(entries[i].key, key)) return true;
+  }
+  return false;
+}
+
+static RuntimeValue destructureRestObject(RuntimeValue src,
+                                          const struct AstDestructureEntry *entries,
+                                          int count) {
+  if (src.type != VALUE_OBJECT) return valueObject(NULL);
+  struct RuntimeObjectEntry *head = NULL;
+  struct RuntimeObjectEntry *tail = NULL;
+  for (struct RuntimeObjectEntry *e = src.as.object.entries; e; e = e->next) {
+    if (!e->key || !e->key[0]) continue;
+    if (e->key[0] == '_' && e->key[1] == '_') continue; /* metadata internal */
+    if (destructureKeyUsed(entries, count, e->key)) continue;
+    struct RuntimeObjectEntry *copy = gcmall(sizeof(*copy));
+    if (!copy) continue;
+    copy->key = gcdup(e->key);
+    copy->value = e->value;
+    copy->next = NULL;
+    if (tail)
+      tail->next = copy;
+    else
+      head = copy;
+    tail = copy;
+  }
+  return valueObject(head);
+}
+
 InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
   if (!n || id < 0 || id >= n->length) return resultNormal(valueNull());
 
@@ -210,6 +258,55 @@ InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
     }
     return r;
   }
+  case NODE_DESTRUCTURE: {
+    /* `[a, b] = arr` / `{name, age} = obj`: evaluasi RHS sekali, lalu
+     * bind tiap entry sesuai posisional (array) atau key (object).
+     * `...rest` mengambil sisa item/field. */
+    InterpreterResult r = interpretNode(n, a->asDestructure.value, e, x);
+    if (r.flow != FLOW_NORMAL) return r;
+    RuntimeValue src = r.value;
+    bool isObject = a->asDestructure.isObject;
+    if ((isObject && src.type != VALUE_OBJECT) ||
+        (!isObject && src.type != VALUE_ARRAY)) {
+      if (x)
+        addRuntimeError(x, ERR_TYPE_MISMATCH, isObject ? "object" : "array",
+                        "cannot destructure value of this type");
+      return resultFlow(FLOW_ERROR, valueNull());
+    }
+    for (int i = 0; i < a->asDestructure.length; i++) {
+      struct AstDestructureEntry *entry = &a->asDestructure.entries[i];
+      const char *k = entry->name;
+      if (!k || !*k) continue;
+      RuntimeValue item = valueNull();
+      if (entry->rest) {
+        item = isObject ? destructureRestObject(src, a->asDestructure.entries,
+                                                a->asDestructure.length)
+                        : destructureRestArray(src, entry->index);
+      } else if (isObject) {
+        valueObjectGet(src, entry->key, &item);
+      } else if (entry->index >= 0 && entry->index < src.as.array.length) {
+        item = src.as.array.items[entry->index];
+      }
+
+      if (!a->asDestructure.isConst && semIsConst(e, k)) {
+        static char message[256];
+        snprintf(message, sizeof(message), "cannot reassign const variable '%s'", k);
+        if (x)
+          addError(x, (ErrorInfo){.code = "ConstError",
+                                  .message = message,
+                                  .line = n->ast[id].line,
+                                  .row = n->ast[id].row,
+                                  .type = ERR_TYPE_MISMATCH});
+        return resultFlow(FLOW_ERROR, valueNull());
+      }
+      if (a->asDestructure.isConst)
+        semSetConst(e, k, item);
+      else
+        semSet(e, k, item);
+      if (a->asDestructure.isPub) semMarkPub(e, k);
+    }
+    return resultNormal(src);
+  }
   case NODE_CONDITIONAL_ASSIGN: {
     const char *k = nameOf(n, a->conditionalAssign.target);
     RuntimeValue old;
@@ -291,6 +388,35 @@ InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
     if (r.flow != FLOW_NORMAL) return r;
     return a->asReturn.explicitReturn ? resultFlow(FLOW_RETURN, r.value) : r;
   }
+  case NODE_YIELD: {
+    RuntimeValue value = valueNull();
+    if (a->asYield.expression >= 0) {
+      InterpreterResult r = interpretNode(n, a->asYield.expression, e, x);
+      if (r.flow != FLOW_NORMAL) return r;
+      value = r.value;
+    }
+    RuntimeValue arr = valueNull();
+    if (!semGet(e, "__yield_values__", &arr) || arr.type != VALUE_ARRAY) {
+      arr = valueArray(NULL, 0);
+      semSet(e, "__yield_values__", arr);
+    }
+    int newLen = arr.as.array.length + 1;
+    RuntimeValue *items = gcrealloc(arr.as.array.items, sizeof(RuntimeValue) * (size_t)newLen);
+    if (!items) {
+      if (x)
+        addError(x, (ErrorInfo){.code = "InternalError",
+                                .message = "out of memory growing yield array",
+                                .line = n->ast[id].line,
+                                .row = n->ast[id].row,
+                                .type = ERR_INTERNAL});
+      return resultFlow(FLOW_ERROR, valueNull());
+    }
+    items[newLen - 1] = value;
+    arr.as.array.items = items;
+    arr.as.array.length = newLen;
+    semSet(e, "__yield_values__", arr);
+    return resultNormal(valueNull());
+  }
   case NODE_BLOCK: {
     RuntimeValue last = valueNull();
     for (int i = 0; i < a->block.length; i++) {
@@ -307,6 +433,44 @@ InterpreterResult interpretStatement(Node *n, int id, RuntimeEnv *e, Error *x) {
     if (valueTruthy(c.value)) return interpretNode(n, a->asIf.thenBlock, e, x);
     if (a->asIf.elseBlock >= 0) return interpretNode(n, a->asIf.elseBlock, e, x);
     return resultNormal(valueNull());
+  }
+  case NODE_TRY: {
+    /* Try/catch: jalankan body; bila ada error baru (atau FLOW_ERROR),
+     * potong error itu dari daftar, bind pesannya ke variable catch,
+     * lalu jalankan handler. Error yang sudah tertangkap tidak
+     * dilaporkan lagi di akhir program. */
+    int errBefore = x ? x->size : 0;
+    InterpreterResult r = resultNormal(valueNull());
+    if (a->asTry.body >= 0) {
+      AstNode *bodyNode = &n->ast[a->asTry.body];
+      if (bodyNode->type == NODE_BLOCK) {
+        /* Statement di dalam try berhenti pada error pertama (sejajar
+         * throw): sisa body tidak dijalankan saat error tertangkap. */
+        for (int i = 0; i < bodyNode->block.length; i++) {
+          r = interpretNode(n, bodyNode->block.statements[i], e, x);
+          if (r.flow != FLOW_NORMAL) break;
+          if (x && x->size > errBefore) break;
+        }
+      } else {
+        r = interpretNode(n, a->asTry.body, e, x);
+      }
+    }
+    bool failed = (r.flow == FLOW_ERROR) || (x && x->size > errBefore);
+    if (!failed) return r;
+
+    static char message[MAX_MESSAGE_LENGTH];
+    if (x && x->size > errBefore) {
+      ErrorInfo *info = &x->info[errBefore];
+      const char *msg = info->message ? info->message : info->code;
+      snprintf(message, sizeof(message), "%s", msg ? msg : "Error");
+      x->size = errBefore; /* error sudah ditangani catch */
+    } else {
+      snprintf(message, sizeof(message), "Error");
+    }
+
+    if (a->asTry.errorVar)
+      semSet(e, a->asTry.errorVar, valueString(message));
+    return interpretNode(n, a->asTry.handler, e, x);
   }
   case NODE_BREAK:
     return resultFlow(FLOW_BREAK, valueNull());

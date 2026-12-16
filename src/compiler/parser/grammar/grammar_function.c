@@ -165,6 +165,7 @@ int grammarParseFunction(Request *r, int a, int b, int limit, int *pos) {
     int close = grammarMatchClose(t, head, limit, LBRACE, RBRACE);
     int body = close >= 0 ? grammarParseBlock(r, head, close) : -1;
     int id = createFunctionDeclFull(r->node, name, ps, pcs, n, body, returnType, isPub);
+    if (id >= 0) r->node->ast[id].function.hasYield = grammarNodeHasYield(r->node, body);
     *pos = close >= 0 ? close + 1 : b;
     return id;
   }

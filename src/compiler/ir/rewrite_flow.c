@@ -565,6 +565,9 @@ static void astIdUseWalk(IdUseCtx *c, int id) {
     case NODE_RETURN:
       astIdUseWalk(c, a->asReturn.expression);
       break;
+    case NODE_YIELD:
+      astIdUseWalk(c, a->asYield.expression);
+      break;
     case NODE_ANNOTATION:
       astIdUseWalk(c, a->annotation.value);
       break;

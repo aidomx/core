@@ -127,10 +127,22 @@ void buildFunctionDecl(IRBuilder *b, Node *node, const AstNode *a) {
     }
   }
 
+  /* Generator gula array: `yield` menambah ke array lokal; function
+   * mengembalikan array itu saat body selesai tanpa `return` eksplisit. */
+  IRValue *yieldSlot = NULL;
+  if (a->function.hasYield) {
+    yieldSlot = newLocal(b, "__yield_values__");
+    IRType *arrType = irTypeCreate(IR_TYPE_ARRAY, "array", 0);
+    IRValue *arr = irTemp(arrType);
+    irEmit(b->block, irAlloc(arr, arrType, irNumber(0, numberType()), 0, 0));
+    irEmit(b->block, irStore(yieldSlot, arr));
+  }
+
   buildStatementValue(b, a->function.body);
 
   /* Pastikan blok terakhir selalu berakhir dengan return. */
-  if (b->block->last && b->block->last->op != IR_RETURN) irEmit(b->block, irReturn(irNull(NULL)));
+  if (b->block->last && b->block->last->op != IR_RETURN)
+    irEmit(b->block, irReturn(yieldSlot ? yieldSlot : irNull(NULL)));
 
   b->function = savedFn;
   b->block = savedBlock;
@@ -360,6 +372,23 @@ IRValue *buildStatementValue(IRBuilder *b, int id) {
     return NULL;
   case NODE_IF:
     buildIf(b, node, a);
+    return NULL;
+  case NODE_TRY:
+    /* Try/catch butuh penanganan error runtime penuh (tangkap, potong
+     * daftar error, bind pesan ke variable catch) — ditrampolin ke
+     * interpreter seperti class/mod: payload call.count = AST node id. */
+    irEmit(b->block, irInterp(id, nullType()));
+    return NULL;
+  case NODE_DESTRUCTURE:
+    /* Destructuring butuh evaluasi nilai + binding per entry dengan
+     * semantik runtime penuh (const guard, rest, object key) —
+     * trampolin ke interpreter seperti try/case. */
+    irEmit(b->block, irInterp(id, nullType()));
+    return NULL;
+  case NODE_YIELD:
+    /* yield menambah nilai ke array lokal generator; runtime penuh
+     * (grow array + binding) lewat trampoline interpreter. */
+    irEmit(b->block, irInterp(id, nullType()));
     return NULL;
   case NODE_LOOP:
     buildLoop(b, node, a);

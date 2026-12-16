@@ -9,6 +9,10 @@ void refreshDisplay(ReplState *repl) {
   Buffer *buf = repl->buffer;
   Editor *ed = repl->editor;
 
+  /* Indent baris aktif dihitung ulang dari `{`/`}` yang sudah ada,
+   * supaya `}` sejajar dengan pembukanya. */
+  updateIndent(repl);
+
   if (ed->indentLevel > 0) {
     printf("\033[1;30m%d\033[0m", ed->lineNumber);
 

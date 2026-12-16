@@ -21,6 +21,12 @@ static const char *getDeclNeedle(Node *node, int nodeId) {
     return getDeclNeedle(node, n->asComment.type);
   case NODE_IF:
     return "if";
+  case NODE_TRY:
+    return "try";
+  case NODE_YIELD:
+    return "yield";
+  case NODE_DESTRUCTURE:
+    return n->asDestructure.isObject ? "{" : "[";
   case NODE_LOOP:
     return n->loop.kind;
   case NODE_FUNCTION_DECL:

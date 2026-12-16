@@ -208,6 +208,7 @@ static const char *specExampleWeb =
     "  - dbname: app\n"
     "  - dbuser: -\n"
     "  - dbpass: -\n"
+    "  - secretKey: -\n"
     "  - vps:\n"
     "    - settingan vps\n";
 
@@ -225,7 +226,8 @@ static const char *specExampleGeneric =
     "  - dbport: 5432\n"
     "  - dbname: app\n"
     "  - dbuser: -\n"
-    "  - dbpass: -\n";
+    "  - dbpass: -\n"
+    "  - secretKey: -\n";
 
 static bool specFileExists(const char *path) {
   struct stat st;

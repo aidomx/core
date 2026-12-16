@@ -110,6 +110,44 @@ bool printStructuralAst(Node *node, int index, int level) {
       printAst(node, n->asIf.elseBlock, level + 2);
     }
     return true;
+  case NODE_DESTRUCTURE:
+    printIndent(level);
+    printf("Destructure%s%s:\n", n->asDestructure.isObject ? " (object)" : " (array)",
+           n->asDestructure.isConst ? " (const)" : "");
+    for (int i = 0; i < n->asDestructure.length; i++) {
+      struct AstDestructureEntry *e = &n->asDestructure.entries[i];
+      printIndent(level + 1);
+      if (e->rest)
+        printf("...%s\n", e->name ? e->name : "?");
+      else if (n->asDestructure.isObject)
+        printf("%s: %s\n", e->key ? e->key : "?", e->name ? e->name : "?");
+      else
+        printf("[%d] %s\n", e->index, e->name ? e->name : "?");
+    }
+    printIndent(level + 1);
+    printf("Value:\n");
+    printAst(node, n->asDestructure.value, level + 2);
+    return true;
+  case NODE_YIELD:
+    printIndent(level);
+    printf("Yield:\n");
+    if (n->asYield.expression >= 0) printAst(node, n->asYield.expression, level + 1);
+    return true;
+  case NODE_TRY:
+    printIndent(level);
+    printf("Try:\n");
+    if (n->asTry.body >= 0) {
+      printIndent(level + 1);
+      printf("Body:\n");
+      printAst(node, n->asTry.body, level + 2);
+    }
+    if (n->asTry.handler >= 0) {
+      printIndent(level + 1);
+      printf("Catch%s%s:\n", n->asTry.errorVar ? " " : "",
+             n->asTry.errorVar ? n->asTry.errorVar : "");
+      printAst(node, n->asTry.handler, level + 2);
+    }
+    return true;
   case NODE_ANNOTATION:
     printIndent(level);
     printf("Annotation:\n");

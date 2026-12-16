@@ -141,6 +141,11 @@ RuntimeValue execCall(IRMachine *m, IRValue *callee, IRValue **args, size_t coun
       }
     }
     if (r.flow == FLOW_ERROR) machineHalt(m);
+    if (function->hasYield && r.flow == FLOW_NORMAL) {
+      RuntimeValue arr = valueNull();
+      if (semGet(local, "__yield_values__", &arr) && arr.type == VALUE_ARRAY) return arr;
+      return valueArray(NULL, 0);
+    }
     return r.value;
   }
 
