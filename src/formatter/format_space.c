@@ -290,6 +290,16 @@ static void fmtClassifyOps(const char *src, FmtTok *toks, int n) {
 
     if (t->kind != FMT_TOK_OP) continue;
 
+    /* Wildcard import/export: `import * as x from ./X`,
+     * `import * from ./X`, `export * from ./X`. `*` di sini adalah
+     * pemisah deklarasi, bukan operator unary, jadi butuh spasi di kedua
+     * sisi (`*as`/`*from` adalah hasil salah klasifikasi). */
+    if (fmtTokIs(src, t, "*") && i > 0 &&
+        (fmtTokIs(src, &toks[i - 1], "import") || fmtTokIs(src, &toks[i - 1], "export"))) {
+      t->op = FMT_OP_BINARY;
+      continue;
+    }
+
     bool prevOperand = i > 0 && fmtEndsOperand(src, &toks[i - 1]);
     bool nextExpr = i + 1 < n && fmtStartsExpr(src, &toks[i + 1]);
 
