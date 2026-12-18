@@ -261,6 +261,115 @@ void buildConditionalAssign(IRBuilder *b, Node *node, const AstNode *a) {
   b->block = endBlock;
 }
 
+/* ==================== Enum ==================== */
+
+/* Member enum bentuk baru (grammar_enum.c): Annotation(Name, Type, Value)
+ * atau Identifier/Literal-ID bare (auto-increment). */
+static bool enumMemberInfo(Node *node, int id, const char **nameOut,
+                           int *typeIdOut, int *valueIdOut) {
+  if (!node || id < 0 || id >= node->length) return false;
+  AstNode *m = &node->ast[id];
+  *nameOut = NULL;
+  *typeIdOut = -1;
+  *valueIdOut = -1;
+  if (m->type == NODE_ANNOTATION) {
+    if (m->annotation.name < 0 || m->annotation.name >= node->length)
+      return false;
+    AstNode *n = &node->ast[m->annotation.name];
+    if (n->type == NODE_IDENTIFIER)
+      *nameOut = n->identifier.name;
+    else if (n->type == NODE_LITERAL_ID)
+      *nameOut = n->string.value;
+    if (!*nameOut) return false;
+    *typeIdOut = m->annotation.type;
+    *valueIdOut = m->annotation.value;
+    return true;
+  }
+  if (m->type == NODE_IDENTIFIER)
+    *nameOut = m->identifier.name;
+  else if (m->type == NODE_LITERAL_ID)
+    *nameOut = m->string.value;
+  return *nameOut != NULL;
+}
+
+/* Nilai member enum yang bisa diturunkan murni ke IR konstanta. Nilai
+ * ekspresi kompleks tetap lewat trampoline interpreter. */
+static bool enumLiteralValue(Node *node, int id) {
+  if (id < 0 || id >= node->length) return false;
+  NodeType t = node->ast[id].type;
+  return t == NODE_NUMBER || t == NODE_DECIMAL || t == NODE_BOOLEAN ||
+         t == NODE_STRING || t == NODE_NULLABLE;
+}
+
+static bool enumTypeIsColor(Node *node, int typeId) {
+  if (typeId < 0) return false;
+  char buffer[256];
+  return formatAstTypeName(node, typeId, buffer, sizeof(buffer)) &&
+         !strcmp(buffer, "color");
+}
+
+/* Lower enum konstan menjadi object IR + binding member, sejajar
+ * interpretEnum. Return false bila ada bagian yang butuh runtime penuh
+ * (tipe color / nilai non-literal) agar pemanggil memakai IR_INTERP. */
+static bool buildEnumDecl(IRBuilder *b, Node *node, const AstNode *a) {
+  int bodyId = a->asEnum.body;
+  if (bodyId < 0 || bodyId >= node->length ||
+      node->ast[bodyId].type != NODE_BLOCK)
+    return false;
+  AstNode *body = &node->ast[bodyId];
+
+  for (int i = 0; i < body->block.length; i++) {
+    const char *mname = NULL;
+    int typeId = -1, valueId = -1;
+    if (!enumMemberInfo(node, body->block.statements[i], &mname, &typeId,
+                        &valueId))
+      continue;
+    if (enumTypeIsColor(node, typeId)) return false;
+    if (valueId >= 0 && !enumLiteralValue(node, valueId)) return false;
+  }
+
+  const char *name = nodeName(node, a->asEnum.name);
+  IRType *objType = irTypeCreate(IR_TYPE_OBJECT, "object", 0);
+  IRValue *obj = irTemp(objType);
+  irEmit(b->block, irAlloc(obj, objType, NULL, 0, 0));
+
+  long long next = 0;
+  for (int i = 0; i < body->block.length; i++) {
+    const char *mname = NULL;
+    int typeId = -1, valueId = -1;
+    if (!enumMemberInfo(node, body->block.statements[i], &mname, &typeId,
+                        &valueId))
+      continue;
+    IRValue *val = NULL;
+    if (valueId >= 0) {
+      val = buildNode(b, valueId);
+      if (!val) val = irNull(nullType());
+      if (val->kind == IR_VALUE_CONSTANT &&
+          val->data.constant.kind == IR_CONST_NUMBER)
+        next = val->data.constant.as.number + 1;
+      else if (val->kind == IR_VALUE_CONSTANT)
+        next = 0;
+    } else {
+      val = irNumber(next, numberType());
+      next++;
+    }
+    IRValue *slot = scopeFind(b, mname);
+    if (!slot) slot = newLocal(b, mname);
+    irEmit(b->block, irStore(slot, val));
+    irEmit(b->block, irMemberSet(obj, mname, val));
+  }
+
+  if (name) {
+    IRValue *marker =
+        irString(name, irTypeCreate(IR_TYPE_STRING, "string", 0));
+    irEmit(b->block, irMemberSet(obj, "__enum", marker));
+    IRValue *slot = scopeFind(b, name);
+    if (!slot) slot = newLocal(b, name);
+    irEmit(b->block, irStore(slot, obj));
+  }
+  return true;
+}
+
 void buildAnnotation(IRBuilder *b, Node *node, const AstNode *a) {
   (void)node;
   const char *name = nodeName(b->astRef, a->annotation.name);
@@ -412,9 +521,10 @@ IRValue *buildStatementValue(IRBuilder *b, int id) {
     irEmit(b->block, irInterp(id, nullType()));
     return NULL;
   case NODE_ENUM_DECL:
-    /* Enum (design/enum.txt): trampoline ke interpreter — konstanta
-     * member dan object nama enum di-bind ke env. */
-    irEmit(b->block, irInterp(id, nullType()));
+    /* Enum konstan (design/enum.txt) diturunkan ke object IR + binding
+     * member; nilai non-literal atau tipe color tetap trampoline. */
+    if (!buildEnumDecl(b, node, a))
+      irEmit(b->block, irInterp(id, nullType()));
     return NULL;
   case NODE_CLASS_DECL:
     /* Class = presentation di atas struct (design/new_class.txt).
