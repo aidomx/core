@@ -243,7 +243,10 @@ void fmtLoop(Formatter *f, Node *node, int id) {
       fmtStr(f, ";");
       fmtSep(f);
     }
-    fmtNode(f, node, n->loop.condition);
+    if (n->loop.condition >= 0)
+      fmtNode(f, node, n->loop.condition);
+    else
+      fmtStr(f, "_");
     if (n->loop.step >= 0) {
       fmtStr(f, ";");
       fmtSep(f);

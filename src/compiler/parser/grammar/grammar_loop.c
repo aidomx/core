@@ -75,6 +75,28 @@ int grammarParseLoop(Request *r, int a, int b, int limit, int *pos) {
     return GRAMMAR_NO_MATCH;
   }
 
+  /* Infinite loop: `for _: ...` / `for _ { ... }` dan pasangannya
+   * `rev _: ...` / `rev _ { ... }`. Wildcard `_` bukan variable; loop
+   * berjalan tanpa kondisi sampai `break`/`return` (atau batas runtime).
+   * untuk `for` dan `rev`. */
+  if ((!strcmp(k, "for") || !strcmp(k, "rev")) && a + 1 < b &&
+      t->data[a + 1].value && !strcmp(t->data[a + 1].value, "_")) {
+    int sep = -1;
+    for (int i = a + 2; i < b; i++) {
+      if (grammarIsWhitespace(t, i)) continue;
+      if (t->data[i].type == COLON || t->data[i].type == LBRACE)
+        sep = i;
+      break;
+    }
+    if (sep > 0) {
+      int bs = (t->data[sep].type == COLON) ? sep + 1 : sep;
+      int next = b;
+      int body = grammarParseKeywordBody(r, bs, limit, &next);
+      *pos = next;
+      return createLoop(r->node, k, -1, body);
+    }
+  }
+
   /* old_loop/mixed (design/next_loop.txt): `for i=0; i < 10: ...` /
    * `rev i=10; i > 0 { ... }` — header berisi `init; cond` dipisah
    * SEMICOLON. Increment/decrement diurus sistem (for maju, rev

@@ -6,6 +6,10 @@ Rupa language v1.0
 rupa <file.rp>         Run a Rupa script
 rupa <file.rp> -o <bin> [-O0|-O1|-O2|-O3|-Os|-Og|-g]
                        Compile to native binary via C (default -O2)
+rupa <file.rp> --target wasm32 -o <out.wasm>
+                       Compile to WebAssembly via WASM backend (Track B)
+rupa <file.rp> --target wasm32-c -o <out.wasm>
+                       Compile via C + clang wasm32-wasi (Track A)
 rupa -e <code>         Execute code
 rupa -                 Execute code from stdin (heredoc/pipe)
 rupa -e --             Alias of `rupa -` (stdin)
@@ -46,6 +50,10 @@ Compiler commands
 
 rupa <file.rp> -o <bin> [-O0|-O1|-O2|-O3|-Os|-Og|-g]
                        Compile to native binary via C (default -O2)
+rupa <file.rp> --target wasm32 -o <out.wasm>
+                       Compile to WebAssembly via WASM backend (Track B)
+rupa <file.rp> --target wasm32-c -o <out.wasm>
+                       Compile via C + clang wasm32-wasi (Track A)
 rupa ast <file.rp>     Show AST
 rupa ir <file.rp>      Show IR
 rupa irexec <file.rp>  Execute IR

@@ -1,4 +1,5 @@
 #include <rupa.h>
+#include <math.h>
 
 #include "rewrite_internal.h"
 
@@ -131,7 +132,7 @@ IRValue *foldBinary(IROpcode op, IRValue *l, IRValue *r) {
     break;
   case IR_MOD:
     if (b == 0) return NULL;
-    out = (double)((int64_t)a % (int64_t)b);
+    out = fmod(a, b);
     break;
   case IR_EQ:
     return irBoolean(a == b, boolType());

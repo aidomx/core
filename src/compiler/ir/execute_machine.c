@@ -1,4 +1,5 @@
 #include <rupa.h>
+#include <math.h>
 #include "execute_internal.h"
 
 /* execute_machine.c — core mesin eksekusi IR: register temp, get/set
@@ -248,7 +249,7 @@ RuntimeValue evalBinaryValue(IROpcode op, RuntimeValue l, RuntimeValue r) {
     if (numericL && numericR && b != 0)
       return l.type == VALUE_NUMBER && r.type == VALUE_NUMBER
                  ? valueNumber(l.as.number % r.as.number)
-                 : valueDecimal((double)((int64_t)a % (int64_t)b));
+                 : valueDecimal(fmod(a, b));
     return valueNull();
 
   case IR_EQ:

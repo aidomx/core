@@ -416,6 +416,7 @@ int run(const char *paths[], int length) {
 
   const char *index = paths[1];
   const char *output = NULL;
+  const char *targetName = NULL;
   char ccFlags[256] = "";
   bool hasOptFlag = false;
 
@@ -440,6 +441,23 @@ int run(const char *paths[], int length) {
       i++;
       continue;
     }
+    if (!optionsDone && !strcmp(paths[i], "--target")) {
+      if (i + 1 >= length || !paths[i + 1] || !*paths[i + 1]) {
+        fprintf(stderr, "rupa: --target requires a target name (mis. wasm32)\n");
+        return 1;
+      }
+      targetName = paths[i + 1];
+      i++;
+      continue;
+    }
+    if (!optionsDone && !strncmp(paths[i], "--target=", 9)) {
+      targetName = paths[i] + 9;
+      if (!*targetName) {
+        fprintf(stderr, "rupa: --target requires a target name (mis. wasm32)\n");
+        return 1;
+      }
+      continue;
+    }
     if (!optionsDone && runnerIsCompileFlag(paths[i])) {
       size_t used = strlen(ccFlags);
       int need = snprintf(ccFlags + used, sizeof(ccFlags) - used,
@@ -458,7 +476,22 @@ int run(const char *paths[], int length) {
     progArgs[progArgc++] = paths[i];
   }
 
+  BackendKind backend = BACKEND_C;
+  if (targetName) {
+    bool targetOk = false;
+    backend = backendKindFromTarget(targetName, &targetOk);
+    if (!targetOk) {
+      fprintf(stderr,
+              "rupa: unknown target '%s' (didukung: wasm32, wasm32-c; tanpa --target = C native)\n",
+              targetName);
+      return 1;
+    }
+  }
   bool compile = output != NULL;
+  if (targetName && !compile) {
+    fprintf(stderr, "rupa: --target %s requires -o <output>\n", targetName);
+    return 1;
+  }
   if (!compile && ccFlags[0]) {
     fprintf(stderr, "rupa: compiler flag '%s' requires -o <output>\n", ccFlags);
     return 1;
@@ -627,8 +660,12 @@ int run(const char *paths[], int length) {
 
     if (compile) {
       /* Frontend selesai. Backend compiler hanya menerima IR. */
-      int status = compileIRWithFlags(cachedIr, node, index, output,
-                                      ccFlags[0] ? ccFlags : NULL);
+      int status;
+      if (backend == BACKEND_C)
+        status = compileIRWithFlags(cachedIr, node, index, output,
+                                    ccFlags[0] ? ccFlags : NULL);
+      else
+        status = compileIRWithBackend(cachedIr, node, index, output, backend);
       return status;
     }
 

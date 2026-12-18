@@ -69,8 +69,6 @@ InterpreterResult interpretLoop(Node *node, AstNode *ast, RuntimeEnv *env,
       continue;
     if (r.flow == FLOW_RETURN || r.flow == FLOW_ERROR)
       return r;
-    if (ast->loop.condition < 0)
-      break;
   }
   return resultNormal(last);
 }

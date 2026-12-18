@@ -125,6 +125,7 @@ void buildLoop(IRBuilder *b, Node *node, const AstNode *a) {
 
   bool isFor = a->loop.kind && !strcmp(a->loop.kind, "for");
   bool isRev = a->loop.kind && !strcmp(a->loop.kind, "rev");
+  bool infinite = (isFor || isRev) && a->loop.condition < 0;
 
   /* Binding loop implisit (design loop): variable belum ada = milik
    * loop — di-unbind setelah loop (print(i) => undefined). Variable
@@ -259,11 +260,22 @@ void buildLoop(IRBuilder *b, Node *node, const AstNode *a) {
 
   LoopCtx ctx = {.b = b,
                  .breakTarget = endBlock,
-                 .continueTarget = (isFor || isRev) ? stepBlock : condBlock,
+                 .continueTarget = (isFor || isRev) && !infinite ? stepBlock : condBlock,
                  .parent = g_loop};
   g_loop = &ctx;
 
-  if (isFor || isRev) {
+  if (infinite) {
+    /* `for _` / `rev _`: loop tanpa kondisi sampai break/return. */
+    irEmit(b->block, irJump(condBlock));
+    b->block = condBlock;
+    irEmit(b->block, irBranch(irBoolean(1, boolType()), bodyBlock, endBlock));
+
+    b->block = bodyBlock;
+    buildBlock(b, a->loop.body);
+    irEmit(b->block, irJump(condBlock));
+
+    b->block = endBlock;
+  } else if (isFor || isRev) {
     /* Semantik range-loop Rupa — disetarakan baris-per-baris dengan
      * interpretForLoop / interpretRevLoop:
      *   - counter = variable user itu sendiri. Kondisi dan step membaca
