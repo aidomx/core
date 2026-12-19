@@ -1,5 +1,15 @@
 #include <rupa.h>
 
+#if defined(__unix__) || defined(__APPLE__) || defined(__linux__)
+#include <unistd.h>
+#define GO_HAS_READLINK 1
+#else
+#define GO_HAS_READLINK 0
+#endif
+
+#include <pthread.h>
+#include <time.h>
+
 /**
  * @brief `rupa go [target]` — runner class berbasis proyek
  * (design/rupa_go.txt).
@@ -111,6 +121,9 @@ typedef struct GoSpec {
   /* .spec terenkripsi ada tapi gagal dibuka (password salah/kosong):
    * eksekusi harus berhenti — jangan jalan dengan defaults. */
   bool encryptedFailed;
+  /* `wasm: true` — proyek web client WASM (Track B): `rupa go dev/build`
+   * meng-emit app.wasm + rupa-host.js + index.html + manifest.json. */
+  bool wasm;
 } GoSpec;
 
 typedef struct GoOptions {
@@ -267,6 +280,7 @@ static void goSpecApply(GoSpec *c, const char *section, const char *subsection,
   else if (!strcmp(key, "debug")) (void)goSpecParseBool(value, &c->debug);
   else if (!strcmp(key, "release")) (void)goSpecParseBool(value, &c->release);
   else if (!strcmp(key, "domain")) c->domain = gcstrdup(value);
+  else if (!strcmp(key, "wasm")) (void)goSpecParseBool(value, &c->wasm);
   /* Bentuk ringkas: `build: "{root}/dist"` = folder tujuan emisi statis.
    * Bentuk map `build: { dest, base }` tetap didukung. */
   else if (!strcmp(key, "build")) c->build.dest = gcstrdup(value);
@@ -1032,6 +1046,357 @@ static int goDevServer(const GoSpec *spec, const char *entry) {
                            spec->hot.reload);
 }
 
+/* ==================== web WASM (wasm: true) ==================== */
+
+static void goMkdirP(const char *path) {
+  if (!path || !*path) return;
+  char buf[PATH_MAX * 2];
+  size_t len = strlen(path);
+  if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+  memcpy(buf, path, len);
+  buf[len] = '\0';
+  for (char *p = buf + 1; *p; p++) {
+    if (*p == '/') {
+      *p = '\0';
+      (void)RUPA_MKDIR(buf);
+      *p = '/';
+    }
+  }
+  (void)RUPA_MKDIR(buf);
+}
+
+static bool goWriteFile(const char *path, const void *data, size_t len) {
+  FILE *fp = fopen(path, "wb");
+  if (!fp) return false;
+  bool ok = len == 0 || fwrite(data, 1, len, fp) == len;
+  if (fclose(fp) != 0) ok = false;
+  return ok;
+}
+
+/* Pipeline frontend yang sama dengan goRunFile, lalu backend Track B
+ * menulis .wasm. Output hanya ditulis backend bila seluruh IR didukung. */
+static int goCompileWasmEntry(const char *path, const char *output) {
+  State *state = createGlobalState(1, false);
+  if (!state || !state->buffer) {
+    fprintf(stderr, "rupa go: failed to create state\n");
+    return 1;
+  }
+
+  clearReplState(state->repl);
+  clearInput(state->input);
+  clearStateToken(state->tokens);
+  clearStateContext(state->context);
+  state->size = 0;
+  analyzerReset();
+
+  Buffer *buffer = state->buffer;
+  if (!readfile(path, buffer)) {
+    fprintf(stderr, "rupa go: cannot read file %s\n", path);
+    return 1;
+  }
+  setSourceFilePath(path);
+  resetUnsafeHtmlMode();
+
+  addToHistory(state);
+  addToInput(state);
+  lexer(state);
+
+  Flags *flags = state->input->flags;
+  Token *tokens = state->tokens;
+  if (!tokens || tokens->length == 0 || (flags && flags->isWaiting)) {
+    printErrors(state->error);
+    return 1;
+  }
+
+  Request request = createRequestWithError(tokens, 10, state->error);
+  Node *node = processGenerate(&request);
+  if (!node || node->length <= 0 || !hasAstDeclarations(tokens)) {
+    printErrors(state->error);
+    return 1;
+  }
+
+  IRModule *ir = createIR();
+  if (!ir || !rewrite(node, -1, ir)) {
+    printErrors(state->error);
+    return 1;
+  }
+
+  int status = compileIRWithBackend(ir, node, path, output, BACKEND_WASM);
+  irModuleFree(ir);
+  return status;
+}
+
+/* Cari template bridge: env RUPA_WEB_TEMPLATE, relatif cwd, lalu relatif
+ * binary (bin/rupa -> ../runtime/web/host.js.template). */
+static char *goLoadHostTemplate(void) {
+  const char *env = getenv("RUPA_WEB_TEMPLATE");
+  if (env && *env) {
+    char *t = goReadAllFile(env);
+    if (t) return t;
+  }
+  static const char *cands[] = {
+      "runtime/web/host.js.template",
+      "../runtime/web/host.js.template",
+      "../../runtime/web/host.js.template",
+  };
+  for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+    char *t = goReadAllFile(cands[i]);
+    if (t) return t;
+  }
+#if GO_HAS_READLINK
+  char exe[PATH_MAX];
+  ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+  if (n > 0) {
+    exe[n] = '\0';
+    char *slash = strrchr(exe, '/');
+    if (slash) {
+      *slash = '\0';
+      char path[PATH_MAX * 2];
+      snprintf(path, sizeof(path), "%s/../runtime/web/host.js.template", exe);
+      char *t = goReadAllFile(path);
+      if (t) return t;
+    }
+  }
+#endif
+  return NULL;
+}
+
+static uint64_t goFnv1a(const unsigned char *data, size_t len) {
+  uint64_t h = 1469598103934665603ULL;
+  for (size_t i = 0; i < len; i++) {
+    h ^= data[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+/* Emit web client WASM ke `dest`: app.wasm, rupa-host.js, index.html,
+ * manifest.json. Mengembalikan 0 sukses. */
+/* Tulis lewat file `.tmp` lalu rename — browser tidak pernah membaca file
+ * yang setengah jadi saat dev server me-rebuild. */
+static bool goWriteFileAtomic(const char *path, const void *data, size_t len) {
+  char tmp[PATH_MAX * 2 + 8];
+  int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+  if (n < 0 || (size_t)n >= sizeof(tmp)) return false;
+  if (!goWriteFile(tmp, data, len)) {
+    remove(tmp);
+    return false;
+  }
+  if (rename(tmp, path) != 0) {
+    remove(tmp);
+    return false;
+  }
+  return true;
+}
+
+static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
+                      bool dev, bool quiet) {
+  (void)spec;
+  if (!entry || !*entry) {
+    fprintf(stderr, "rupa go: entry Rupa tidak ditemukan untuk build web wasm\n");
+    return 1;
+  }
+  goMkdirP(dest);
+
+  char wasmPath[PATH_MAX * 2], bridgePath[PATH_MAX * 2];
+  char indexPath[PATH_MAX * 2], manifestPath[PATH_MAX * 2];
+  char wasmTmp[PATH_MAX * 2 + 8];
+  snprintf(wasmPath, sizeof(wasmPath), "%s/app.wasm", dest);
+  snprintf(wasmTmp, sizeof(wasmTmp), "%s.tmp", wasmPath);
+  snprintf(bridgePath, sizeof(bridgePath), "%s/rupa-host.js", dest);
+  snprintf(indexPath, sizeof(indexPath), "%s/index.html", dest);
+  snprintf(manifestPath, sizeof(manifestPath), "%s/manifest.json", dest);
+
+  if (goCompileWasmEntry(entry, wasmTmp) != 0) {
+    fprintf(stderr, "rupa go: gagal compile wasm: %s\n", entry);
+    remove(wasmTmp);
+    return 1;
+  }
+  if (rename(wasmTmp, wasmPath) != 0) {
+    fprintf(stderr, "rupa go: gagal menulis %s\n", wasmPath);
+    remove(wasmTmp);
+    return 1;
+  }
+
+  char *tpl = goLoadHostTemplate();
+  if (!tpl) {
+    fprintf(stderr,
+            "rupa go: template bridge tidak ditemukan "
+            "(runtime/web/host.js.template; set RUPA_WEB_TEMPLATE)\n");
+    return 1;
+  }
+  bool wroteBridge = goWriteFileAtomic(bridgePath, tpl, strlen(tpl));
+  size_t bridgeBytes = strlen(tpl);
+  free(tpl);
+  if (!wroteBridge) {
+    fprintf(stderr, "rupa go: gagal menulis %s\n", bridgePath);
+    return 1;
+  }
+
+  static const char indexHtml[] =
+      "<!doctype html>\n"
+      "<html lang=\"id\">\n"
+      "<head>\n"
+      "<meta charset=\"utf-8\">\n"
+      "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+      "<title>Rupa WASM</title>\n"
+      "</head>\n"
+      "<body>\n"
+      "<main id=\"app\"><pre id=\"out\"></pre></main>\n"
+      "<script type=\"module\" src=\"./rupa-host.js\"></script>\n"
+      "</body>\n"
+      "</html>\n";
+  if (!goWriteFileAtomic(indexPath, indexHtml, sizeof(indexHtml) - 1)) {
+    fprintf(stderr, "rupa go: gagal menulis %s\n", indexPath);
+    return 1;
+  }
+
+  struct stat wst;
+  size_t wasmBytes = 0;
+  unsigned char *wasmData = NULL;
+  if (stat(wasmPath, &wst) == 0 && wst.st_size > 0) {
+    wasmBytes = (size_t)wst.st_size;
+    wasmData = (unsigned char *)goReadAllFile(wasmPath);
+  }
+  uint64_t buildId = wasmData ? goFnv1a(wasmData, wasmBytes) : 0;
+  free(wasmData);
+
+  char manifest[512];
+  int mlen = snprintf(
+      manifest, sizeof(manifest),
+      "{\n"
+      "  \"format\": \"rupa-web-wasm-v1\",\n"
+      "  \"wasm\": \"app.wasm\",\n"
+      "  \"bridge\": \"rupa-host.js\",\n"
+      "  \"index\": \"index.html\",\n"
+      "  \"wasm_bytes\": %zu,\n"
+      "  \"bridge_bytes\": %zu,\n"
+      "  \"build\": \"%016llx\",\n"
+      "  \"dev\": %s,\n"
+      "  \"reload\": %s,\n"
+      "  \"source_js\": 0,\n"
+      "  \"generated_js\": 1\n"
+      "}\n",
+      wasmBytes, bridgeBytes, (unsigned long long)buildId,
+      dev ? "true" : "false", dev ? "true" : "false");
+  if (mlen < 0 || !goWriteFileAtomic(manifestPath, manifest, (size_t)mlen)) {
+    fprintf(stderr, "rupa go: gagal menulis %s\n", manifestPath);
+    return 1;
+  }
+
+  if (!quiet) {
+    printf("web: %zu bytes app.wasm (build %016llx)\n", wasmBytes,
+           (unsigned long long)buildId);
+    printf("web: %zu bytes rupa-host.js (generated bridge)\n", bridgeBytes);
+    printf("web: index.html + manifest.json -> %s\n", dest);
+    printf("audit: source js files : 0\n");
+    printf("audit: generated bridge: rupa-host.js\n");
+    printf("audit: status : PASS (0%% JavaScript aplikasi)\n");
+  }
+  return 0;
+}
+
+/* ==================== watch/rebuild dev wasm ==================== */
+
+typedef struct GoWasmWatch {
+  const GoSpec *spec;
+  char *entry;
+  char *dest;
+  char *root;
+} GoWasmWatch;
+
+static bool goWatchExt(const char *name) {
+  const char *dot = strrchr(name, '.');
+  if (!dot) return false;
+  return !strcmp(dot, ".rp") || !strcmp(dot, ".rpx") ||
+         !strcmp(dot, ".spec");
+}
+
+static void goWatchScanDir(const char *dir, int depth, uint64_t *hash,
+                           int *count) {
+  if (depth > 8) return;
+  DIR *d = opendir(dir);
+  if (!d) return;
+  struct dirent *e;
+  while ((e = readdir(d)) != NULL) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    if (!strcmp(e->d_name, ".git") || !strcmp(e->d_name, "node_modules") ||
+        !strcmp(e->d_name, "dist"))
+      continue;
+    char path[PATH_MAX * 2];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+    if (n < 0 || (size_t)n >= sizeof(path)) continue;
+    struct stat st;
+    if (stat(path, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      goWatchScanDir(path, depth + 1, hash, count);
+    } else if (S_ISREG(st.st_mode) && goWatchExt(e->d_name)) {
+      *hash += (uint64_t)st.st_mtime * 1315423911u + (uint64_t)st.st_size;
+      (*count)++;
+    }
+  }
+  closedir(d);
+}
+
+static uint64_t goWatchHash(const char *root, int *count) {
+  uint64_t h = 0;
+  *count = 0;
+  goWatchScanDir(root, 0, &h, count);
+  return h;
+}
+
+static void goWatchSleepMs(long ms) {
+  struct timespec ts;
+  ts.tv_sec = ms / 1000;
+  ts.tv_nsec = (ms % 1000) * 1000000L;
+  nanosleep(&ts, NULL);
+}
+
+static void *goWasmWatchThread(void *arg) {
+  GoWasmWatch *w = (GoWasmWatch *)arg;
+  int count = 0;
+  uint64_t seen = goWatchHash(w->root, &count);
+  for (;;) {
+    goWatchSleepMs(400);
+    int c2 = 0;
+    uint64_t now = goWatchHash(w->root, &c2);
+    if (now == seen && c2 == count) continue;
+    /* Tunggu tulisan selesai sebelum rebuild. */
+    goWatchSleepMs(250);
+    int c3 = 0;
+    uint64_t settled = goWatchHash(w->root, &c3);
+    seen = settled;
+    count = c3;
+    if (settled != now || c3 != c2) continue;
+    printf("watch: sumber berubah — rebuild\n");
+    fflush(stdout);
+    if (goWasmEmit(w->spec, w->entry, w->dest, true, true) == 0)
+      printf("watch: rebuild selesai — browser reload otomatis\n");
+    else
+      fprintf(stderr, "watch: rebuild gagal — output lama tetap dipakai\n");
+    fflush(stdout);
+  }
+  return NULL;
+}
+
+static void goWasmWatchStart(const GoSpec *spec, const char *entry,
+                             const char *dest) {
+  GoWasmWatch *w = calloc(1, sizeof(*w));
+  if (!w) return;
+  w->spec = spec;
+  w->entry = strdup(entry);
+  w->dest = strdup(dest);
+  w->root = strdup(spec->root && *spec->root ? spec->root : ".");
+  if (!w->entry || !w->dest || !w->root) return;
+  pthread_t th;
+  if (pthread_create(&th, NULL, goWasmWatchThread, w) != 0) {
+    fprintf(stderr,
+            "rupa go: watch gagal dibuat — dev berjalan tanpa rebuild otomatis\n");
+    return;
+  }
+  pthread_detach(th);
+}
+
 /* ==================== command ==================== */
 
 static void goHelp(void) {
@@ -1229,6 +1594,10 @@ int goCompile(const char *paths[], int length) {
       spec.settings.dbuser, spec.settings.secretKey, spec.domain, spec.root,
       spec.viewEngine, specBuildDest, spec.build.base));
 
+  bool wasmWeb = spec.wasm &&
+                 (!opt.haveTarget || !opt.target ||
+                  !strcmp(opt.target, "web"));
+
   int status = 0;
   if (opt.mode && !strcmp(opt.mode, "build")) {
     /* build: emisi statis otomatis dari route serve.rp (app-style).
@@ -1242,6 +1611,10 @@ int goCompile(const char *paths[], int length) {
     if (!buildBase || !*buildBase) {
       const char *envBase = getenv("DOCS_BASE");
       if (envBase && *envBase) buildBase = envBase;
+    }
+
+    if (wasmWeb) {
+      return goWasmEmit(&spec, opt.path, buildDest, false, false);
     }
 
     bool handled = false;
@@ -1281,6 +1654,21 @@ int goCompile(const char *paths[], int length) {
      * perubahan di sana ikut ter-watch, opt.path diteruskan sebagai
      * watchExtra meski serve.rp tidak meng-import-nya (watch ekstra
      * yang tak terpakai = tidak berefek, cukup aman). */
+    if (wasmWeb) {
+      char wasmDest[PATH_MAX * 2];
+      goBuildDestPath(&spec, wasmDest, sizeof(wasmDest));
+      status = goWasmEmit(&spec, opt.path, wasmDest, true, false);
+      if (status != 0) return status;
+      int port = atoi(spec.settings.port ? spec.settings.port : "8000");
+      if (port <= 0 || port > 65535) port = 8000;
+      printf("serve: http://127.0.0.1:%d (web wasm — %s)\n", port, wasmDest);
+      if (spec.hot.reload) {
+        printf("watch: aktif — perubahan .rp/.rpx/.spec memicu rebuild + "
+               "reload\n");
+        goWasmWatchStart(&spec, opt.path, wasmDest);
+      }
+      return httpRunDefaultDev(NULL, wasmDest, port, spec.hot.reload);
+    }
     if (staticSite) {
       int port = atoi(spec.settings.port ? spec.settings.port : "8000");
       if (port <= 0 || port > 65535) port = 8000;

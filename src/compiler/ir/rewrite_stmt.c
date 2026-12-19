@@ -81,7 +81,10 @@ void buildProgram(IRBuilder *b, Node *node, int root) {
 }
 
 void buildFunctionDecl(IRBuilder *b, Node *node, const AstNode *a) {
-  const char *name = nodeName(node, a->function.name);
+  buildFunctionDeclNamed(b, node, a, nodeName(node, a->function.name));
+}
+
+void buildFunctionDeclNamed(IRBuilder *b, Node *node, const AstNode *a, const char *name) {
 
   IRFunction *savedFn = b->function;
   IRBlock *savedBlock = b->block;

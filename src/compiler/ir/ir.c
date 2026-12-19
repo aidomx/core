@@ -420,6 +420,9 @@ void irModuleFree(IRModule *module) {
     IRFunction *next_function = function->next;
 
     gcfree(function->params);
+    for (size_t c = 0; c < function->capture_count; c++)
+      gcfree(function->captures[c]);
+    gcfree(function->captures);
 
     for (IRBlock *block = function->first_block; block;) {
       IRBlock *next_block = block->next;

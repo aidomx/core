@@ -108,11 +108,11 @@ int grammarParseAssignment(Request *r, int a, int b, int *pos) {
           ok = false;
           break;
         }
-        const char *first = t->data[i].value;
+        char *first = t->data[i].value;
         i++;
         while (i < close && grammarIsWhitespace(t, i)) i++;
-        const char *key = NULL;
-        const char *name = first;
+        char *key = NULL;
+        char *name = first;
         if (isObject) {
           key = first;
           if (i < close && t->data[i].type == COLON) {

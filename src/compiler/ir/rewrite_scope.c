@@ -10,10 +10,32 @@
  * sentinel) sehingga scopePop berhenti di batas scope-nya.
  * ============================================================ */
 
+void closureRecordCapture(IRBuilder *b, const char *name) {
+  if (!b || !name || !name[0]) return;
+  for (size_t i = 0; i < b->closureCaptureCount; i++)
+    if (!strcmp(b->closureCaptures[i], name)) return;
+  if (b->closureCaptureCount == b->closureCaptureCap) {
+    size_t next = b->closureCaptureCap ? b->closureCaptureCap * 2 : 4;
+    const char **grown = gcrealloc(b->closureCaptures, next * sizeof(*grown));
+    if (!grown) return;
+    b->closureCaptures = grown;
+    b->closureCaptureCap = next;
+  }
+  b->closureCaptures[b->closureCaptureCount++] = gcdup(name);
+}
+
 IRValue *scopeFind(IRBuilder *b, const char *name) {
   if (!name) return NULL;
   for (ScopeMap *s = b->scopes; s; s = s->next)
     if (s->name && strcmp(s->name, name) == 0) return s->value;
+  /* Sedang melower body closure: nama yang hanya ada di scope luar = capture. */
+  if (b->outerScopes)
+    for (ScopeMap *s = b->outerScopes; s; s = s->next)
+      if (s->name && strcmp(s->name, name) == 0) {
+        b->closureCaptured = true;
+        closureRecordCapture(b, name);
+        break;
+      }
   return NULL;
 }
 

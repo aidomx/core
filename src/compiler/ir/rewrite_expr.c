@@ -30,6 +30,54 @@ int pipeSegments(Node *node, int id, int *segs, int cap) {
   return nseg;
 }
 
+/* Lower arrow anonim ke IRFunction "__closure_<id>" (pendekatan B).
+ * Body yang membaca variabel scope luar = capture: IRFunction dibuang dan
+ * posisi tetap IR_INTERP. Nested closure dilarang (inClosure). */
+static void tryLowerClosure(IRBuilder *b, Node *node, const AstNode *a, int id) {
+  if (b->inClosure || a->function.name >= 0) return;
+  char nm[32];
+  snprintf(nm, sizeof(nm), "__closure_%d", id);
+  for (IRFunction *f = b->module->first_function; f; f = f->next)
+    if (f->name && strcmp(f->name, nm) == 0) return; /* sudah dilower */
+
+  IRFunction *prevLast = b->module->last_function;
+  ScopeMap *savedOuter = b->outerScopes;
+  const char **savedCaps = b->closureCaptures;
+  size_t savedCapCount = b->closureCaptureCount;
+  size_t savedCapCap = b->closureCaptureCap;
+  b->closureCaptures = NULL;
+  b->closureCaptureCount = 0;
+  b->closureCaptureCap = 0;
+  b->outerScopes = b->scopes;
+  b->closureCaptured = false;
+  b->inClosure = true;
+
+  buildFunctionDeclNamed(b, node, a, nm);
+
+  b->inClosure = false;
+  b->outerScopes = savedOuter;
+
+  /* Simpan daftar capture pada IRFunction yang baru dibuat. Body closure
+   * tetap diturunkan ke IR; backend WASM memakai environment untuk
+   * capture lokal, variabel top-level tetap lewat sel global modul. */
+  IRFunction *created = b->module->last_function;
+  if (created && created != prevLast && b->closureCaptureCount > 0) {
+    created->captures = gccalloc(b->closureCaptureCount, sizeof(char *));
+    if (created->captures) {
+      for (size_t i = 0; i < b->closureCaptureCount; i++)
+        created->captures[i] = gcdup(b->closureCaptures[i]);
+      created->capture_count = b->closureCaptureCount;
+    }
+  }
+  for (size_t i = 0; i < b->closureCaptureCount; i++)
+    gcfree((void *)b->closureCaptures[i]);
+  gcfree(b->closureCaptures);
+  b->closureCaptures = savedCaps;
+  b->closureCaptureCount = savedCapCount;
+  b->closureCaptureCap = savedCapCap;
+  b->closureCaptured = false;
+}
+
 IRValue *buildNode(IRBuilder *b, int id) {
   if (id < 0 || !b->astRef || id >= b->astRef->length) return irNull(NULL);
 
@@ -434,6 +482,7 @@ IRValue *buildNode(IRBuilder *b, int id) {
      * runtime oleh interpreter (menangkap env saat evaluasi) —
      * trampoline, sejajar jalur AST/backend C. Fungsi bernama tetap
      * ditangani buildStatementValue sebagai IRFunction module. */
+    tryLowerClosure(b, node, a, id);
     IRInstruction *in = irInterp(id, nullType());
     IRValue *res = in->result;
     irEmit(b->block, in);

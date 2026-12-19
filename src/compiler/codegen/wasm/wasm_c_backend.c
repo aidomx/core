@@ -120,7 +120,7 @@ static const char *kRuntimePrelude =
 "typedef struct { int len, cap; Val *items; } Arr;\n"
 "typedef struct ObjEntry { char *key; Val val; struct ObjEntry *next; } ObjEntry;\n"
 "typedef struct { ObjEntry *head, *tail; } Obj;\n"
-"enum { T_NULL = 0, T_NUM = 1, T_BOOL = 2, T_STR = 3, T_ARR = 4, T_OBJ = 5, T_DEC = 6 };\n"
+"enum { T_NULL = 0, T_NUM = 1, T_BOOL = 2, T_STR = 3, T_ARR = 4, T_OBJ = 5, T_DEC = 6, T_FN = 7 };\n"
 "static Val v_null(void) { Val v = {T_NULL, 0, \"\", NULL, 0.0}; return v; }\n"
 "static Val v_num(long long n) { Val v = {T_NUM, n, \"\", NULL, 0.0}; return v; }\n"
 "static Val v_bool(int b) { Val v = {T_BOOL, b ? 1 : 0, \"\", NULL, 0.0}; return v; }\n"
@@ -128,6 +128,7 @@ static const char *kRuntimePrelude =
 "static Val v_arr(Arr *a) { Val v = {T_ARR, 0, \"\", a, 0.0}; return v; }\n"
 "static Val v_obj(Obj *o) { Val v = {T_OBJ, 0, \"\", o, 0.0}; return v; }\n"
 "static Val v_dec(double d) { Val v = {T_DEC, 0, \"\", NULL, d}; return v; }\n"
+"static Val v_fn(long long id, void *env) { Val v = {T_FN, id, \"\", env, 0.0}; return v; }\n"
 "static int rt_isnum(Val v) { return v.tag == T_NUM || v.tag == T_DEC; }\n"
 "static double rt_numof(Val v) { return v.tag == T_DEC ? v.dec : (double)v.num; }\n"
 "static Val rt_numres(Val a, Val b, double d) {\n"
@@ -139,6 +140,11 @@ static const char *kRuntimePrelude =
 "static void rt_fail(const char *code, const char *msg) {\n"
 "  fprintf(stderr, \"%s: %s\\n\", code, msg);\n"
 "  exit(1);\n"
+"}\n"
+"static Val *rt_env_alloc(int n) {\n"
+"  Val *env = (Val *)calloc((size_t)(n > 0 ? n : 1), sizeof(Val));\n"
+"  if (!env) rt_fail(\"MemoryError\", \"out of memory\");\n"
+"  return env;\n"
 "}\n"
 "static int rt_truthy(Val v) {\n"
 "  switch (v.tag) {\n"
@@ -183,6 +189,7 @@ static const char *kRuntimePrelude =
 "  case T_DEC: snprintf(buf, sizeof(buf), \"%g\", v.dec); rs_add(s, buf); break;\n"
 "  case T_BOOL: rs_add(s, v.num ? \"true\" : \"false\"); break;\n"
 "  case T_STR: rs_add(s, v.str ? v.str : \"\"); break;\n"
+"  case T_FN: rs_add(s, \"<function>\"); break;\n"
 "  case T_ARR: {\n"
 "    Arr *a = (Arr *)v.ptr;\n"
 "    rs_add(s, \"[\");\n"
@@ -258,7 +265,7 @@ static const char *kRuntimePrelude =
 "  if (a.tag != b.tag) return 0;\n"
 "  switch (a.tag) {\n"
 "  case T_NULL: return 1;\n"
-"  case T_NUM: case T_BOOL: return a.num == b.num;\n"
+"  case T_NUM: case T_BOOL: case T_FN: return a.num == b.num;\n"
 "  case T_DEC: return a.dec == b.dec;\n"
 "  case T_STR: return strcmp(a.str ? a.str : \"\", b.str ? b.str : \"\") == 0;\n"
 "  case T_ARR: {\n"
@@ -643,6 +650,8 @@ typedef struct Var {
   bool isGlobal;
   bool fallbackGlobal;
   int globalIdx;
+  int envIdx;
+  bool envOwn; /* true: __own_env (lingkungan fungsi), false: __env (closure) */
 } Var;
 
 typedef struct PresVar {
@@ -714,6 +723,8 @@ static const char *fmName(FuncMap *m, IRValue *v, bool isParam) {
   slot->isGlobal = false;
   slot->fallbackGlobal = false;
   slot->globalIdx = -1;
+  slot->envIdx = -1;
+  slot->envOwn = false;
   snprintf(slot->name, sizeof(slot->name), "v%zu", m->count);
   m->count++;
   return slot->name;
@@ -741,6 +752,156 @@ static void markFunctionGlobals(FuncMap *m, bool isEntry,
     else if (!var->isParam)
       var->fallbackGlobal = true;
   }
+}
+
+static IRFunction *findFunctionByName(IRModule *ir, const char *name);
+
+/* Capture lokal closure (bukan sel global modul) mendapat slot environment. */
+static int fnCaptureEnvIndex(const IRFunction *fn, const GlobalNames *gl,
+                             const char *name) {
+  if (!fn || !name || !gl) return -1;
+  int idx = 0;
+  for (size_t i = 0; i < fn->capture_count; i++) {
+    const char *cn = fn->captures[i];
+    if (!cn || globalNameIndex(gl, cn) >= 0) continue;
+    if (!strcmp(cn, name)) return idx;
+    idx++;
+  }
+  return -1;
+}
+
+static size_t fnCaptureEnvCount(const IRFunction *fn, const GlobalNames *gl) {
+  if (!fn || !gl) return 0;
+  size_t n = 0;
+  for (size_t i = 0; i < fn->capture_count; i++) {
+    const char *cn = fn->captures[i];
+    if (cn && globalNameIndex(gl, cn) < 0) n++;
+  }
+  return n;
+}
+
+typedef struct CapSet {
+  const char **names;
+  size_t count;
+  size_t cap;
+} CapSet;
+
+static void capSetFree(CapSet *cs) {
+  if (!cs) return;
+  free(cs->names);
+  cs->names = NULL;
+  cs->count = cs->cap = 0;
+}
+
+static void capSetAdd(CapSet *cs, const char *name) {
+  if (!cs || !name) return;
+  for (size_t i = 0; i < cs->count; i++)
+    if (!strcmp(cs->names[i], name)) return;
+  if (cs->count == cs->cap) {
+    size_t next = cs->cap ? cs->cap * 2 : 4;
+    const char **grown = realloc(cs->names, next * sizeof(*grown));
+    if (!grown) return;
+    cs->names = grown;
+    cs->cap = next;
+  }
+  cs->names[cs->count++] = name;
+}
+
+static int capSetIndex(const CapSet *cs, const char *name) {
+  if (!cs || !name) return -1;
+  for (size_t i = 0; i < cs->count; i++)
+    if (!strcmp(cs->names[i], name)) return (int)i;
+  return -1;
+}
+
+/* Daftar capture lokal dari closure yang dibuat fn (layout environment). */
+static CapSet functionCaptureEnvNames(IRModule *ir, IRFunction *fn,
+                                      const GlobalNames *gl) {
+  CapSet cs;
+  memset(&cs, 0, sizeof(cs));
+  if (!ir || !fn || !gl) return cs;
+  for (IRBlock *b = fn->first_block; b; b = b->next) {
+    for (IRInstruction *i = b->first; i; i = i->next) {
+      if (i->op != IR_INTERP) continue;
+      char cname[32];
+      snprintf(cname, sizeof(cname), "__closure_%d", (int)i->data.call.count);
+      IRFunction *tf = findFunctionByName(ir, cname);
+      if (!tf) continue;
+      for (size_t k = 0; k < tf->capture_count; k++) {
+        const char *cn = tf->captures[k];
+        if (!cn || globalNameIndex(gl, cn) >= 0) continue;
+        capSetAdd(&cs, cn);
+      }
+    }
+  }
+  return cs;
+}
+
+/* Indeks environment closure mengikuti layout fungsi induk (shared). */
+static int closureCaptureEnvIndex(IRModule *ir, IRFunction *closureFn,
+                                  const GlobalNames *gl, const char *name) {
+  if (!ir || !closureFn || !gl || !name) return -1;
+  if (closureFn->name && !strncmp(closureFn->name, "__closure_", 10)) {
+    int id = atoi(closureFn->name + 10);
+    for (IRFunction *p = ir->first_function; p; p = p->next) {
+      bool parent = false;
+      for (IRBlock *b = p->first_block; b && !parent; b = b->next)
+        for (IRInstruction *i = b->first; i; i = i->next)
+          if (i->op == IR_INTERP && (int)i->data.call.count == id) {
+            parent = true;
+            break;
+          }
+      if (!parent) continue;
+      CapSet cs = functionCaptureEnvNames(ir, p, gl);
+      int idx = capSetIndex(&cs, name);
+      capSetFree(&cs);
+      if (idx >= 0) return idx;
+    }
+  }
+  return fnCaptureEnvIndex(closureFn, gl, name);
+}
+
+static void markFunctionCaptures(FuncMap *m, IRFunction *fn,
+                                 const GlobalNames *gl, IRModule *ir) {
+  if (!m || !fn || !gl) return;
+  CapSet own = ir ? functionCaptureEnvNames(ir, fn, gl) : (CapSet){0};
+  bool closureFn = fn->capture_count > 0;
+  for (size_t i = 0; i < m->count; i++) {
+    Var *var = &m->vars[i];
+    IRValue *v = var->v;
+    if (!v || !v->data.name) continue;
+    if (v->kind != IR_VALUE_LOCAL && v->kind != IR_VALUE_GLOBAL &&
+        v->kind != IR_VALUE_PARAM)
+      continue;
+    if (closureFn) {
+      for (size_t k = 0; k < fn->capture_count; k++) {
+        if (!fn->captures[k] || strcmp(fn->captures[k], v->data.name) != 0)
+          continue;
+        /* Capture top-level: baca lewat fallbackGlobal, tulis lokal.
+         * Capture lokal: baca dari environment, tulis lokal (presence). */
+        if (globalNameIndex(gl, v->data.name) < 0) {
+          var->envIdx = closureCaptureEnvIndex(ir, fn, gl, v->data.name);
+          var->envOwn = false;
+        }
+        break;
+      }
+    }
+    if (var->envIdx < 0) {
+      int li = capSetIndex(&own, v->data.name);
+      if (li >= 0) {
+        var->envIdx = li;
+        var->envOwn = true;
+      }
+    }
+  }
+  capSetFree(&own);
+}
+
+static IRFunction *findFunctionByName(IRModule *ir, const char *name) {
+  if (!ir || !name) return NULL;
+  for (IRFunction *f = ir->first_function; f; f = f->next)
+    if (f->name && !strcmp(f->name, name)) return f;
+  return NULL;
 }
 
 static void collectOperand(FuncMap *m, IRValue *v, CErr *err) {
@@ -977,7 +1138,18 @@ static void emitValueExpr(CBuf *out, FuncMap *m, IRValue *v, CErr *err,
   default: {
     Var *var = varOf(m, v);
     if (var) {
-      if (var->isGlobal) {
+      if (var->envIdx >= 0) {
+        if (var->envOwn) {
+          cbAppendf(out, "__own_env[%d]", var->envIdx);
+        } else {
+          int pidx = fmPresIdx(m, v->data.name);
+          if (pidx >= 0)
+            cbAppendf(out, "(pres_%d ? %s : __env[%d])", pidx, var->name,
+                      var->envIdx);
+          else
+            cbAppendf(out, "__env[%d]", var->envIdx);
+        }
+      } else if (var->isGlobal) {
         cbAppendf(out, "gv_%d", var->globalIdx);
       } else if (var->fallbackGlobal) {
         int pidx = fmPresIdx(m, v->data.name);
@@ -1014,6 +1186,10 @@ static void emitAssign(CBuf *out, FuncMap *m, IRValue *target, IRValue *value,
   if (!name) {
     cErrSet(err, "wasm-c backend: target store tidak dikenal di fungsi '%s'",
             fnName);
+    return;
+  }
+  if (tv && tv->envIdx >= 0 && tv->envOwn) {
+    cbAppendf(out, "  __own_env[%d] = %s;\n", tv->envIdx, valueExpr);
     return;
   }
   if (isNamedValue(target)) {
@@ -1083,6 +1259,9 @@ static void emitFunction(CBuf *out, IRModule *ir, IRFunction *fn, int fnIdx,
   fmInit(&map);
   collectFunctionValues(&map, fn, err);
   markFunctionGlobals(&map, isEntry, globals);
+  markFunctionCaptures(&map, fn, globals, ir);
+  size_t envCount = fnCaptureEnvCount(fn, globals);
+  CapSet ownCaps = functionCaptureEnvNames(ir, fn, globals);
   if (err->msg && err->msg[0]) {
     fmFree(&map);
     return;
@@ -1105,6 +1284,10 @@ static void emitFunction(CBuf *out, IRModule *ir, IRFunction *fn, int fnIdx,
   } else {
     cbAppendf(out, "static Val fn_%d(", fnIdx);
     size_t emitted = 0;
+    if (envCount > 0) {
+      cbAppend(out, "Val *__env");
+      emitted = 1;
+    }
     for (size_t p = 0; p < fn->param_count; p++) {
       IRValue *pv = fn->params[p];
       const char *pn = pv ? varName(&map, pv) : NULL;
@@ -1115,6 +1298,16 @@ static void emitFunction(CBuf *out, IRModule *ir, IRFunction *fn, int fnIdx,
     }
     if (!emitted) cbAppend(out, "void");
     cbAppend(out, ") {\n");
+  }
+
+  /* Environment bersama untuk variabel lokal yang di-capture closure. */
+  if (ownCaps.count > 0)
+    cbAppendf(out, "  Val *__own_env = rt_env_alloc(%zu);\n", ownCaps.count);
+  /* Param yang di-capture harus masuk ke environment bersama. */
+  for (size_t i = 0; i < map.count; i++) {
+    Var *v = &map.vars[i];
+    if (v->isParam && v->envIdx >= 0 && v->envOwn)
+      cbAppendf(out, "  __own_env[%d] = %s;\n", v->envIdx, v->name);
   }
 
   /* Deklarasi lokal + lock. Variabel top-level global dipakai langsung
@@ -1303,9 +1496,36 @@ static void emitFunction(CBuf *out, IRModule *ir, IRFunction *fn, int fnIdx,
         }
         break;
       }
+      case IR_INTERP: {
+        /* Closure (tanpa/dengan capture): node arrow/anon yang di-lower
+         * menjadi fungsi `__closure_<id>` menjadi nilai T_FN. Capture
+         * lokal disalin ke environment; variabel top-level tetap lewat
+         * sel global modul. Selain closure ditolak. */
+        char cname[32];
+        snprintf(cname, sizeof(cname), "__closure_%d", (int)i->data.call.count);
+        int cidx = -1;
+        if (!findFunctionIndex(ir, cname, &cidx)) {
+          cErrSet(err,
+                  "wasm-c backend: opcode 'interp' di fungsi '%s' belum didukung "
+                  "(class / struct / module)",
+                  fname);
+          break;
+        }
+        IRFunction *tf = findFunctionByName(ir, cname);
+        size_t en = fnCaptureEnvCount(tf, globals);
+        CBuf expr;
+        cbInit(&expr);
+        if (en > 0)
+          cbAppendf(&expr, "v_fn(%d, __own_env)", cidx);
+        else
+          cbAppendf(&expr, "v_fn(%d, NULL)", cidx);
+        emitAssign(out, &map, i->result, NULL, false,
+                   expr.data ? expr.data : "v_null()", err, fname);
+        cbFree(&expr);
+        break;
+      }
       case IR_REALLOC:
       case IR_FREE:
-      case IR_INTERP:
       case IR_STRSLOT_GET:
       case IR_STRSLOT_SET:
         cErrSet(err,
@@ -1473,9 +1693,36 @@ static void emitFunction(CBuf *out, IRModule *ir, IRFunction *fn, int fnIdx,
         } else {
           int idx = -1;
           if (!findFunctionIndex(ir, cname, &idx)) {
-            cErrSet(err,
-                    "wasm-c backend: call '%s' di fungsi '%s' belum didukung",
-                    cname, fname);
+            if (callee->kind == IR_VALUE_FUNCTION) {
+              cErrSet(err,
+                      "wasm-c backend: call '%s' di fungsi '%s' belum didukung",
+                      cname, fname);
+            } else {
+              /* Closure lewat variabel/nilai: dispatch dinamis T_FN. */
+              CBuf cexpr, call;
+              cbInit(&cexpr); cbInit(&call);
+              emitValueExpr(&cexpr, &map, callee, err, fname);
+              cbAppendf(&call, "rt_call_fn(%s, %zu, ",
+                        cexpr.data ? cexpr.data : "v_null()", argc);
+              if (argc == 0) {
+                cbAppend(&call, "NULL");
+              } else {
+                cbAppend(&call, "(Val[]){");
+                for (size_t a = 0; a < argc; a++) {
+                  if (a) cbAppend(&call, ", ");
+                  cbAppend(&call, argExprs[a].data ? argExprs[a].data : "v_null()");
+                }
+                cbAppend(&call, "}");
+              }
+              cbAppend(&call, ")");
+              if (i->result) {
+                emitAssign(out, &map, i->result, NULL, false,
+                           call.data ? call.data : "v_null()", err, fname);
+              } else {
+                cbAppendf(out, "  %s;\n", call.data ? call.data : "v_null()");
+              }
+              cbFree(&cexpr); cbFree(&call);
+            }
           } else {
             IRFunction *target = NULL;
             int n = 0;
@@ -1573,6 +1820,7 @@ static void emitFunction(CBuf *out, IRModule *ir, IRFunction *fn, int fnIdx,
   else
     cbAppend(out, "  return v_null();\n}\n\n");
 
+  capSetFree(&ownCaps);
   free(blocks.items);
   fmFree(&map);
 }
@@ -1649,6 +1897,10 @@ int compileIRWasmC(IRModule *ir, Node *ast, const char *sourcePath,
       FuncMap pm;
       fmInit(&pm);
       size_t emitted = 0;
+      if (fnCaptureEnvCount(f, &globals) > 0) {
+        cbAppend(&out, "Val *__env");
+        emitted = 1;
+      }
       for (size_t p = 0; p < f->param_count; p++) {
         IRValue *pv = f->params[p];
         if (!pv) continue;
@@ -1663,6 +1915,40 @@ int compileIRWasmC(IRModule *ir, Node *ast, const char *sourcePath,
       fmFree(&pm);
     }
     cbAppend(&out, "\n");
+  }
+
+  /* Closure wrappers + dispatcher untuk IR_INTERP / call tak langsung. */
+  {
+    int idx = 0;
+    for (IRFunction *f = ir->first_function; f; f = f->next, idx++) {
+      if (idx == entryIdx) continue;
+      cbAppendf(&out, "static Val cl_%d(int argc, Val *argv, void *env) {\n", idx);
+      cbAppendf(&out,
+                "  if (argc != %zu) rt_fail(\"TypeError\", \"closure arity mismatch\");\n",
+                f->param_count);
+      cbAppendf(&out, "  return fn_%d(", idx);
+      size_t cargs = 0;
+      if (fnCaptureEnvCount(f, &globals) > 0) {
+        cbAppend(&out, "(Val *)env");
+        cargs = 1;
+      }
+      for (size_t p = 0; p < f->param_count; p++) {
+        if (cargs++ > 0) cbAppend(&out, ", ");
+        cbAppendf(&out, "argv[%zu]", p);
+      }
+      cbAppend(&out, ");\n}\n");
+    }
+    cbAppend(&out, "static Val rt_call_fn(Val f, int argc, Val *argv) {\n");
+    cbAppend(&out,
+              "  if (f.tag != T_FN) rt_fail(\"TypeError\", \"value is not callable\");\n");
+    cbAppend(&out, "  switch ((int)f.num) {\n");
+    idx = 0;
+    for (IRFunction *f = ir->first_function; f; f = f->next, idx++) {
+      if (idx == entryIdx) continue;
+      cbAppendf(&out, "  case %d: return cl_%d(argc, argv, f.ptr);\n", idx, idx);
+    }
+    cbAppend(&out, "  default: rt_fail(\"TypeError\", \"unknown closure\");\n");
+    cbAppend(&out, "  }\n  return v_null();\n}\n\n");
   }
 
   /* Body fungsi: entry dulu? Urutan bebas karena ada forward decl. */

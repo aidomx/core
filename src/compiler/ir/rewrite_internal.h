@@ -34,6 +34,15 @@ struct IRBuilder {
   int opLen;
   /* Nama variable -> IRValue slot (local). Lintas scope dengan marker. */
   ScopeMap *scopes;
+  /* Lowering closure (pendekatan B): scope luar yang diintip, flag capture,
+   * dan penanda sedang di dalam body closure (nested closure dilarang). */
+  ScopeMap *outerScopes;
+  bool closureCaptured;
+  bool inClosure;
+  /* Daftar nama capture untuk closure yang sedang dilower. */
+  const char **closureCaptures;
+  size_t closureCaptureCount;
+  size_t closureCaptureCap;
 };
 
 struct ScopeMap {
@@ -54,6 +63,7 @@ typedef struct LoopCtx {
 /* ==================== rewrite_scope.c ==================== */
 
 IRValue *scopeFind(IRBuilder *b, const char *name);
+void closureRecordCapture(IRBuilder *b, const char *name);
 const char *scopeTypeOf(IRBuilder *b, const char *name);
 void scopeBind(IRBuilder *b, const char *name, IRValue *value);
 void scopeSetType(IRBuilder *b, const char *name, const char *type);
@@ -94,6 +104,7 @@ int pipeSegments(Node *node, int id, int *segs, int cap);
 /* ==================== rewrite_stmt.c ==================== */
 
 void buildProgram(IRBuilder *b, Node *node, int root);
+void buildFunctionDeclNamed(IRBuilder *b, Node *node, const AstNode *a, const char *name);
 void buildFunctionDecl(IRBuilder *b, Node *node, const AstNode *a);
 void buildAssign(IRBuilder *b, Node *node, const AstNode *a, int id);
 void buildConditionalAssign(IRBuilder *b, Node *node, const AstNode *a);
