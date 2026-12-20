@@ -16,9 +16,10 @@
  *   rupa test exec                  → tests/execution (--test-exec)
  *   rupa test repl                  → tests/repl (--test-repl)
  *   rupa test fmt                   → source vs hasil formatter
+ *   rupa test wasm                  → differential WASM (wasmtime)
  *
  * Kategori yang dikenali: syntax, ast, ir, irexec, exec, semantics,
- * repl, fmt (posisi atau lewat --path, boleh berulang — yang terakhir menang).
+ * repl, fmt, codegen, wasm (posisi atau lewat --path).
  * ================================================================ */
 
 static const struct {
@@ -31,6 +32,7 @@ static const struct {
   {"exec", "execution", "exec"},         {"semantic", "semantics", "semantic"},
   {"stress", "stress", "stress"},         {"repl", "repl", "repl"},
   {"fmt", "formatter", "fmt"},           {"codegen", "codegen", "codegen"},
+  {"wasm", "wasm", "wasm"},
 };
 
 static const char *testFindCategoryDir(const char *name) {
@@ -69,6 +71,22 @@ static int testCollectPaths(const char *dir, const char *keyword, FmtPathList *l
 
   if (fmtCollectRp(root, list) != 0) return 1;
   qsort(list->items, (size_t)list->count, sizeof(*list->items), fmtPathCmp);
+
+  /* Kategori wasm hanya menjalankan file top-level tests/wasm/*.rp;
+   * subfolder (host/, modules/) adalah fixture/helper, bukan test. */
+  if (strcmp(dir, "wasm") == 0) {
+    int oldCount = list->count;
+    int kept = 0;
+    size_t prefixLen = strlen(root) + 1;
+    for (int i = 0; i < oldCount; i++) {
+      const char *rel = list->items[i] + prefixLen;
+      if (strchr(rel, '/') == NULL)
+        list->items[kept++] = list->items[i];
+      else
+        free(list->items[i]);
+    }
+    list->count = kept;
+  }
 
   /* Filter kata kunci (substring match, mis. "const" di folder syntax). */
   if (keyword && *keyword) {
@@ -174,6 +192,10 @@ static int testRunGroup(const char *kind, char **paths, int count) {
   }
   if (strcmp(kind, "codegen") == 0) {
     testCodegen((const char **)paths, count);
+    return 0;
+  }
+  if (strcmp(kind, "wasm") == 0) {
+    testWasm((const char **)paths, count);
     return 0;
   }
   return 1;

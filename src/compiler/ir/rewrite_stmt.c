@@ -41,6 +41,10 @@ void buildProgram(IRBuilder *b, Node *node, int root) {
   b->function = fn;
   b->block = irBlockCreate(fn, "entry");
 
+  /* Pre-scan class/struct top-level agar `new`/method call bisa
+   * di-resolve walau deklarasinya muncul belakangan. */
+  buildClassScan(b, node, root);
+
   bool hasMainDecl = false;
   bool mainCalled = false;
   int mainParams = 0;
@@ -77,6 +81,9 @@ void buildProgram(IRBuilder *b, Node *node, int root) {
     }
   }
 
+  /* Class main: construct() jadi entry point setelah semua statement. */
+  buildMainClassEntry(b);
+
   irEmit(b->block, irReturn(irNull(NULL)));
 }
 
@@ -105,7 +112,16 @@ void buildFunctionDeclNamed(IRBuilder *b, Node *node, const AstNode *a, const ch
       retT = irTypeCreate(IR_TYPE_VOID, rtName, 0); /* placeholder name */
   }
 
-  IRFunction *fn = irFunctionCreate(b->module, name ? name : "anonymous", retT);
+  /* Fungsi top-level modul yang di-inline memakai prefix agar tidak
+   * bertabrakan; closure (inClosure) dikecualikan karena backend
+   * mencari nama `__closure_<id>` persis. */
+  char prefixedName[256];
+  const char *fnName = name;
+  if (fnName && !b->inClosure && b->namePrefix && b->namePrefix[0]) {
+    snprintf(prefixedName, sizeof(prefixedName), "%s%s", b->namePrefix, fnName);
+    fnName = prefixedName;
+  }
+  IRFunction *fn = irFunctionCreate(b->module, fnName ? fnName : "anonymous", retT);
   b->function = fn;
   b->block = irBlockCreate(fn, "entry");
   b->scopes = NULL;
@@ -155,10 +171,11 @@ void buildFunctionDeclNamed(IRBuilder *b, Node *node, const AstNode *a, const ch
    * trampoline interpretNode (callLoader/callHandler async, callback).
    * Slot IR_VALUE_FUNCTION menandakan "fungsi dengan nama ini". */
   if (name) {
-    IRValue *slot = irFunctionValue(nullType(), name);
-    irEmit(b->block, irStore(slot, irFunctionValue(nullType(), name)));
+    const char *bindName = fnName ? fnName : name;
+    IRValue *slot = irFunctionValue(nullType(), bindName);
+    irEmit(b->block, irStore(slot, irFunctionValue(nullType(), bindName)));
     /* `pub a() {}` (design fn): binding publik — export surface. */
-    if (a->function.isPub) irEmit(b->block, irMarkPub(irGlobal(nullType(), name)));
+    if (a->function.isPub) irEmit(b->block, irMarkPub(irGlobal(nullType(), bindName)));
   }
 }
 
@@ -205,7 +222,8 @@ void buildAssign(IRBuilder *b, Node *node, const AstNode *a, int id) {
     const char *typeName = annotationTypeName(b, a->assign.type);
     if (typeName) {
       analyzerSetErrorLocation(b->astRef, a->assign.type);
-      irEmit(b->block, irCheckAt(value, typeName, a->assign.value));
+      const char *checkName = irTypeCheckName(b, typeName);
+      irEmit(b->block, irCheckAt(value, checkName, a->assign.value));
     }
   }
 
@@ -222,11 +240,25 @@ void buildAssign(IRBuilder *b, Node *node, const AstNode *a, int id) {
     /* new T() type-driven: catat type dari alokasi — kontrak permanen
      * untuk reassignment polos juga berlaku pada handle new/del. */
     char newType[256];
-    if (memoryNewTypeName(b->astRef, a->assign.value, newType, sizeof(newType))) {
-      scopeSetType(b, name, newType);
-    } else {
+    const char *peakType = memoryNewTypeName(b->astRef, a->assign.value, newType, sizeof(newType))
+                               ? newType
+                               : NULL;
+    if (!peakType && a->assign.value >= 0 && a->assign.value < b->astRef->length) {
+      /* new ClassName(...) — catat tipe class untuk resolusi method. */
+      AstNode *vn = &b->astRef->ast[a->assign.value];
+      if (vn->type == NODE_CALL && vn->call.length >= 1) {
+        const char *cn = nodeName(b->astRef, vn->call.callee);
+        if (cn && !strcmp(cn, "new")) {
+          const char *tn = nodeName(b->astRef, vn->call.args[0]);
+          if (tn && classLookup(b, tn)) peakType = tn;
+        }
+      }
+    }
+    if (peakType) scopeSetType(b, name, peakType);
+    else {
       const char *declared = scopeTypeOf(b, name);
-      if (declared) irEmit(b->block, irCheckAt(value, declared, a->assign.value));
+      if (declared) irEmit(b->block, irCheckAt(value, irTypeCheckName(b, declared),
+                                               a->assign.value));
     }
   }
 
@@ -256,7 +288,8 @@ void buildConditionalAssign(IRBuilder *b, Node *node, const AstNode *a) {
   if (value) {
     /* Kontrak type permanen berlaku juga di x ?= v. */
     const char *declared = scopeTypeOf(b, name);
-    if (declared) irEmit(b->block, irCheckAt(value, declared, a->conditionalAssign.value));
+    if (declared) irEmit(b->block, irCheckAt(value, irTypeCheckName(b, declared),
+                                             a->conditionalAssign.value));
     irEmit(b->block, irStore(slot, value));
   }
   irEmit(b->block, irJump(endBlock));
@@ -389,7 +422,7 @@ void buildAnnotation(IRBuilder *b, Node *node, const AstNode *a) {
   const char *typeName = annotationTypeName(b, a->annotation.type);
   if (typeName) {
     analyzerSetErrorLocation(b->astRef, a->annotation.type);
-    irEmit(b->block, irCheckAt(value, typeName, a->annotation.value));
+    irEmit(b->block, irCheckAt(value, irTypeCheckName(b, typeName), a->annotation.value));
     scopeSetType(b, name, typeName);
   }
 
@@ -436,7 +469,8 @@ void buildReturn(IRBuilder *b, Node *node, const AstNode *a) {
   if (b->function && b->function->return_type && b->function->return_type->name &&
       strcmp(b->function->return_type->name, "void") != 0 &&
       strcmp(b->function->return_type->name, "promise") != 0)
-    irEmit(b->block, irCheckFunctionAt(value, b->function->return_type->name,
+    irEmit(b->block, irCheckFunctionAt(value,
+                                       irTypeCheckName(b, b->function->return_type->name),
                                        a->asReturn.expression, b->function->name));
   irEmit(b->block, irReturn(value));
 }
@@ -518,10 +552,8 @@ IRValue *buildStatementValue(IRBuilder *b, int id) {
     buildFunctionDecl(b, node, a);
     return NULL;
   case NODE_STRUCT_DECL:
-    /* Struktur = kontrak type: trampoline ke interpreter agar
-     * layout terdaftar di analyzer registry (validasi struct-first
-     * juga berlaku di jalur IR). */
-    irEmit(b->block, irInterp(id, nullType()));
+    /* Struktur sudah dipre-scan (metadata field); deklarasi runtime
+     * tidak menghasilkan aksi — nilainya object literal biasa. */
     return NULL;
   case NODE_ENUM_DECL:
     /* Enum konstan (design/enum.txt) diturunkan ke object IR + binding
@@ -530,10 +562,9 @@ IRValue *buildStatementValue(IRBuilder *b, int id) {
       irEmit(b->block, irInterp(id, nullType()));
     return NULL;
   case NODE_CLASS_DECL:
-    /* Class = presentation di atas struct (design/new_class.txt).
-     * Trampoline yang sama: method dalam body ikut tereksekusi via
-     * interpretNode -> statement dispatcher. */
-    irEmit(b->block, irInterp(id, nullType()));
+    /* Class = presentation di atas struct (design/new_class.txt) —
+     * di-lower ke object + method IRFunction (rewrite_class.c). */
+    if (!buildClassDecl(b, node, a, id)) irEmit(b->block, irInterp(id, nullType()));
     return NULL;
   case NODE_MARKER:
     /* Marker `@event:target` mendaftarkan handler event lewat jalur
@@ -541,11 +572,13 @@ IRValue *buildStatementValue(IRBuilder *b, int id) {
     irEmit(b->block, irInterp(id, nullType()));
     return NULL;
   case NODE_MOD:
+    /* Import lokal di-inline saat compile; stdlib/namespace/policy di
+     * luar subset fallback IR_INTERP (error jelas di backend WASM). */
+    if (!buildModuleDecl(b, node, a, id)) irEmit(b->block, irInterp(id, nullType()));
+    return NULL;
   case NODE_ASYNC:
   case NODE_AWAIT:
-    /* Import/export/namespace + async/await butuh runtime penuh
-     * (module loader, export policy, event loop, stdlib registry).
-     * Trampoline ke interpretNode: payload call.count = AST node id. */
+    /* async/await butuh runtime penuh (event loop). */
     irEmit(b->block, irInterp(id, nullType()));
     return NULL;
   case NODE_MEMBER_ASSIGN: {

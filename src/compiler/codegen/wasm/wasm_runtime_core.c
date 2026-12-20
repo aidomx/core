@@ -395,7 +395,7 @@ void buildAdd(WBuf *b) {
   opLocalGet(b, 0); opLocalGet(b, p); opI64ExtendI32U(b); opStoreI64(b, 8);
 }
 
-/* Helper H_WRITE: (ptr,len)->() ke stdout */
+/* Helper H_WRITE: (ptr,len)->() ke fd global 5 (stdout/stderr) */
 void buildWrite(WBuf *b) {
   opI32Const(b, SCRATCH_IOVEC);
   opLocalGet(b, 0);
@@ -403,7 +403,7 @@ void buildWrite(WBuf *b) {
   opI32Const(b, SCRATCH_IOVEC);
   opLocalGet(b, 1);
   opStoreI32(b, 4);
-  opI32Const(b, 1);              /* stdout */
+  opGlobalGet(b, 5);             /* fd target: 1 stdout / 2 stderr */
   opI32Const(b, SCRATCH_IOVEC);
   opI32Const(b, 1);
   opI32Const(b, SCRATCH_NWRITTEN);

@@ -227,6 +227,16 @@ IRValue *buildNode(IRBuilder *b, int id) {
     /* new/del — type-driven memory: arg pertama `new` nama tipe, tak
      * bisa dievaluasi sebagai ekspresi. Trampoline ke interpretCall. */
     bool isMemory = calleeName && (!strcmp(calleeName, "new") || !strcmp(calleeName, "del"));
+    /* new Class/Struct dan method call class/struct di-lower ke IR
+     * murni; di luar subset jatuh ke trampoline di bawah. */
+    if (calleeName && !strcmp(calleeName, "new")) {
+      IRValue *nv = NULL;
+      if (buildNewValue(b, node, id, a, &nv)) return cacheOp(b, id, nv);
+    }
+    if (calleeNode->type == NODE_MEMBER) {
+      IRValue *mv = NULL;
+      if (buildMemberCall(b, node, id, a, &mv)) return cacheOp(b, id, mv);
+    }
     if (isSizeof || isMemory || calleeNode->type == NODE_MEMBER ||
         calleeNode->type == NODE_SUBSCRIPT) {
       /* Method call (arr.push(x), s.split(","), obj.fn()): dispatch

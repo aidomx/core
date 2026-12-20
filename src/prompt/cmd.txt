@@ -6,8 +6,10 @@ Rupa language v1.0
 rupa <file.rp>         Run a Rupa script
 rupa <file.rp> -o <bin> [-O0|-O1|-O2|-O3|-Os|-Og|-g]
                        Compile to native binary via C (default -O2)
-rupa <file.rp> --target wasm32 -o <out.wasm>
+rupa <file.rp> --target wasm32 -o <out.wasm> [--no-cc]
                        Compile to WebAssembly via WASM backend (Track B)
+rupa <file.rp> --backend=wasm -o <out.wasm>
+                       Same as --target wasm32
 rupa <file.rp> --target wasm32-c -o <out.wasm>
                        Compile via C + clang wasm32-wasi (Track A)
 rupa -e <code>         Execute code
@@ -50,8 +52,10 @@ Compiler commands
 
 rupa <file.rp> -o <bin> [-O0|-O1|-O2|-O3|-Os|-Og|-g]
                        Compile to native binary via C (default -O2)
-rupa <file.rp> --target wasm32 -o <out.wasm>
+rupa <file.rp> --target wasm32 -o <out.wasm> [--no-cc]
                        Compile to WebAssembly via WASM backend (Track B)
+rupa <file.rp> --backend=wasm -o <out.wasm>
+                       Same as --target wasm32
 rupa <file.rp> --target wasm32-c -o <out.wasm>
                        Compile via C + clang wasm32-wasi (Track A)
 rupa ast <file.rp>     Show AST
@@ -98,6 +102,7 @@ Examples:
   rupa test exec               Run tests/execution/*.rp
   rupa test repl               Run tests/repl/*.rp
   rupa test stress             Run tests/stress/*.rp
+  rupa test wasm               Run differential WASM tests (wasmtime)
   rupa test syntax 1,2         Run selected files by listed number
   rupa -lt                     List each category with its own numbering
   rupa -lt ast                 List tests/ast/*.rp

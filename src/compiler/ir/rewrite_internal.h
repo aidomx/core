@@ -22,6 +22,36 @@
 typedef struct IRBuilder IRBuilder;
 typedef struct ScopeMap ScopeMap;
 
+/* Registry class/struct untuk lowering ke IR murni (bukan IR_INTERP).
+ * Metadata diisi pre-scan deklarasi; method dibangun menjadi IRFunction
+ * dengan parameter tersembunyi `this` (indeks 0). */
+typedef struct ClassField {
+  char *name;
+  char *type; /* nama tipe field (number/string/.../struct lain) */
+} ClassField;
+
+typedef struct ClassMethod {
+  char *name;
+  char *irName;
+  int declId;     /* node id NODE_FUNCTION_DECL method */
+  int userParams; /* jumlah parameter user (tanpa `this`) */
+  bool hasInput;  /* parameter bernama `input` */
+} ClassMethod;
+
+typedef struct ClassInfo {
+  char *name;
+  char *parent;
+  bool isClass; /* false = struct (hanya metadata field) */
+  bool unsupported;
+  bool methodsBuilt;
+  int declId;
+  ClassField *fields;
+  int fieldCount;
+  ClassMethod *methods;
+  int methodCount;
+  char *created; /* nama method @created, atau NULL */
+} ClassInfo;
+
 struct IRBuilder {
   Node *astRef; /* pool AST sumber */
   IRModule *module;
@@ -43,6 +73,18 @@ struct IRBuilder {
   const char **closureCaptures;
   size_t closureCaptureCount;
   size_t closureCaptureCap;
+  /* Lowering class/struct/module. */
+  ClassInfo **classes;
+  int classCount;
+  int classCap;
+  ClassInfo *currentClass;
+  const char *namePrefix; /* prefix nama slot/fungsi untuk modul di-inline */
+  const char *sourcePath; /* file sumber aktif (untuk path import relatif) */
+  char *mainClass;        /* nama class `main` yang construct-nya entry point */
+  void *moduleState;      /* cache modul + stack loading (rewrite_module.c) */
+  void *wrapperNames;     /* daftar wrapper import yang sudah dibuat */
+  int wrapperCount;
+  int wrapperCap;
 };
 
 struct ScopeMap {
@@ -100,6 +142,24 @@ void buildCase(IRBuilder *b, const AstNode *a);
 
 IRValue *buildNode(IRBuilder *b, int id);
 int pipeSegments(Node *node, int id, int *segs, int cap);
+
+/* ==================== rewrite_class.c ==================== */
+
+void buildClassScan(IRBuilder *b, Node *node, int programRoot);
+ClassInfo *classLookup(IRBuilder *b, const char *name);
+const char *irTypeCheckName(IRBuilder *b, const char *typeName);
+bool buildClassDecl(IRBuilder *b, Node *node, const AstNode *a, int id);
+bool buildNewValue(IRBuilder *b, Node *node, int callId, const AstNode *a,
+                   IRValue **out);
+bool buildMemberCall(IRBuilder *b, Node *node, int id, const AstNode *a,
+                     IRValue **out);
+bool buildMainClassEntry(IRBuilder *b);
+bool classMemberGet(IRBuilder *b, Node *node, const AstNode *a, IRValue **out);
+
+/* ==================== rewrite_module.c ==================== */
+
+typedef struct ModuleState ModuleState;
+bool buildModuleDecl(IRBuilder *b, Node *node, const AstNode *a, int id);
 
 /* ==================== rewrite_stmt.c ==================== */
 

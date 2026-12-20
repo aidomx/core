@@ -12,7 +12,7 @@ static bool isHostBuiltinName(const char *n) {
       "domMove", "domOff", "domFocus", "domScrollIntoView", "domBatchBegin",
       "domBatchEnd", "logWrite", "storageGet", "storageSet", "navPush",
       "navReplace", "navCurrent", "nowMs", "random", "timerSet",
-      "timerClear", "queueMicrotask"};
+      "timerClear", "queueMicrotask", "netFetch", "netAbort"};
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
     if (!strcmp(n, names[i])) return true;
   return false;
@@ -225,7 +225,7 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
   /* code bodies helper */
   WBuf code;
   wbInit(&code);
-  wbU32(&code, HELPER_COUNT + fnCount + 6);
+  wbU32(&code, HELPER_COUNT + fnCount + 7);
   {
     WBuf b;
     wbInit(&b); buildTruthy(&b);
@@ -510,6 +510,16 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
     if (gWasmImportBase > IMP_WASI_COUNT) buildDomBatchEnd(&b); else opUnreachable(&b);
     addCodeBody(&code, &b, 0, 0); wbFree(&b);
   }
+  {
+    WBuf b; wbInit(&b);
+    if (gWasmImportBase > IMP_WASI_COUNT) buildNetFetch(&b); else opUnreachable(&b);
+    addCodeBody(&code, &b, 3, 0); wbFree(&b);
+  }
+  {
+    WBuf b; wbInit(&b);
+    if (gWasmImportBase > IMP_WASI_COUNT) buildNetAbort(&b); else opUnreachable(&b);
+    addCodeBody(&code, &b, 0, 0); wbFree(&b);
+  }
 
   /* Tabel tipe user dihitung di sini (sebelum code) agar call_indirect closure
    * bisa memakai indeks tipe yang sama dengan section type. */
@@ -624,6 +634,79 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
     }
     addCodeBodyF(&code, &b, 2, 1, 0); wbFree(&b);
   }
+  {
+    /* rupa_resume(handler_id, status, ptr, len)->(): panggil handler fetch
+     * dengan dua argumen sel: status (number) dan body (string).
+     * Param 0..3; lokal i32: cell=4, idx=5, cells=6; i64: pl=7. */
+    WBuf b; wbInit(&b);
+    uint32_t cell = 4, idx = 5, cells = 6, pl = 7;
+    opLocalGet(&b, 0);
+    opGlobalGet(&b, 4);
+    opI32GeU(&b);
+    opIf(&b, 0x40);
+    opReturn(&b);
+    opEnd(&b);
+    opGlobalGet(&b, 3);
+    opLocalGet(&b, 0);
+    opI32Const(&b, 16);
+    opI32Mul(&b);
+    opI32Add(&b);
+    opLocalSet(&b, cell);
+    opLocalGet(&b, cell);
+    opLoadI32(&b, 0);
+    opI32Const(&b, TAG_FN);
+    opI32Ne(&b);
+    opIf(&b, 0x40);
+    opReturn(&b);
+    opEnd(&b);
+    opLocalGet(&b, cell);
+    opLoadI64(&b, 8);
+    opLocalSet(&b, pl);
+    opLocalGet(&b, pl);
+    opI64Const(&b, 32);
+    opI64ShrU(&b);
+    opI32WrapI64(&b);
+    opGlobalSet(&b, 2);
+    opLocalGet(&b, pl);
+    opI32WrapI64(&b);
+    opLocalSet(&b, idx);
+    /* dua sel argumen di heap: status {TAG_NUM}, body {TAG_STR} */
+    opI32Const(&b, 32);
+    opCall(&b, H_ALLOC);
+    opLocalSet(&b, cells);
+    opLocalGet(&b, cells);
+    opI32Const(&b, TAG_NUM);
+    opStoreI32(&b, 0);
+    opLocalGet(&b, cells);
+    opI32Const(&b, 0);
+    opStoreI32(&b, 4);
+    opLocalGet(&b, cells);
+    opLocalGet(&b, 1);
+    opI64ExtendI32U(&b);
+    opStoreI64(&b, 8);
+    opLocalGet(&b, cells);
+    opI32Const(&b, TAG_STR);
+    opStoreI32(&b, 16);
+    opLocalGet(&b, cells);
+    opLocalGet(&b, 3);
+    opStoreI32(&b, 20);
+    opLocalGet(&b, cells);
+    opLocalGet(&b, 2);
+    opI64ExtendI32U(&b);
+    opStoreI64(&b, 24);
+    opI32Const(&b, SCRATCH_DISCARD);
+    opLocalGet(&b, cells);
+    opI32Const(&b, 16);
+    opLocalGet(&b, cells);
+    opI32Add(&b);
+    opLocalGet(&b, idx);
+    if (cg->userTypes[2] == UINT32_MAX) {
+      opUnreachable(&b);
+    } else {
+      opCallIndirect(&b, cg->userTypes[2]);
+    }
+    addCodeBodyF(&code, &b, 3, 1, 0); wbFree(&b);
+  }
 
   /* ===== emit sections ===== */
   WBuf *out = &cg->out;
@@ -732,6 +815,10 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
     wbByte(&s, 0x00); wbU32(&s, TY_ONE_I32_VOID);
     wbStr(&s, "rupa_host"); wbStr(&s, "queue_microtask");
     wbByte(&s, 0x00); wbU32(&s, TY_ONE_I32_VOID);
+    wbStr(&s, "rupa_host"); wbStr(&s, "net_fetch");
+    wbByte(&s, 0x00); wbU32(&s, TY_THREE_I32_RET);
+    wbStr(&s, "rupa_host"); wbStr(&s, "net_abort");
+    wbByte(&s, 0x00); wbU32(&s, TY_ONE_I32_VOID);
     wbSection(out, 2, &s);
     }
   }
@@ -739,7 +826,7 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
   /* function section */
   {
     WBuf s; wbInit(&s);
-    wbU32(&s, HELPER_COUNT + fnCount + 6);
+    wbU32(&s, HELPER_COUNT + fnCount + 7);
     /* helpers */
     wbU32(&s, TY_ONE_I32_RET);   /* truthy */
     wbU32(&s, TY_TWO_I32_RET);   /* eq */
@@ -804,6 +891,8 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
     wbU32(&s, TY_TWO_I32_VOID);  /* dom_scroll_into_view: (dst, node) */
     wbU32(&s, TY_ONE_I32_VOID);  /* dom_batch_begin: (dst) */
     wbU32(&s, TY_ONE_I32_VOID);  /* dom_batch_end: (dst) */
+    wbU32(&s, TY_THREE_I32_VOID);/* net_fetch: (dst, url, handler) */
+    wbU32(&s, TY_ONE_I32_VOID);  /* net_abort: (reqId) */
     fidx = 0;
     for (IRFunction *f = ir->first_function; f; f = f->next, fidx++)
       wbU32(&s, userTypes[(uint32_t)f->param_count]);
@@ -815,6 +904,7 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
     wbU32(&s, TY_ONE_I32_VOID);
     wbU32(&s, TY_VOID_VOID);
     wbU32(&s, TY_ONE_I32_VOID); /* rupa_dispatch */
+    wbU32(&s, TY_FOUR_I32_VOID); /* rupa_resume */
     wbSection(out, 3, &s);
   }
 
@@ -839,7 +929,7 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
   /* global section: g_sp, g_heap, g_env (environment closure aktif) */
   {
     WBuf s; wbInit(&s);
-    wbU32(&s, 5);
+    wbU32(&s, 6);
     wbByte(&s, 0x7f); wbByte(&s, 0x01);
     opI32Const(&s, STACK_BASE); opEnd(&s);
     wbByte(&s, 0x7f); wbByte(&s, 0x01);
@@ -851,6 +941,9 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
     opI32Const(&s, 0); opEnd(&s);
     wbByte(&s, 0x7f); wbByte(&s, 0x01);
     opI32Const(&s, 0); opEnd(&s);
+    /* 5: fd tujuan print (1=stdout, 2=stderr) — di-set sebelum H_PRINT */
+    wbByte(&s, 0x7f); wbByte(&s, 0x01);
+    opI32Const(&s, 1); opEnd(&s);
     wbSection(out, 6, &s);
   }
 
@@ -862,8 +955,9 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
     uint32_t freeIdx = startIdx + 3;
     uint32_t gcIdx = startIdx + 4;
     uint32_t dispatchIdx = startIdx + 5;
+    uint32_t resumeIdx = startIdx + 6;
     WBuf s; wbInit(&s);
-    wbU32(&s, 7);
+    wbU32(&s, 8);
     wbStr(&s, "memory"); wbByte(&s, 0x02); wbU32(&s, 0);
     wbStr(&s, "_start"); wbByte(&s, 0x00); wbU32(&s, startIdx);
     wbStr(&s, "rupa_start"); wbByte(&s, 0x00); wbU32(&s, rupaStartIdx);
@@ -871,6 +965,7 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
     wbStr(&s, "rupa_free"); wbByte(&s, 0x00); wbU32(&s, freeIdx);
     wbStr(&s, "rupa_gc"); wbByte(&s, 0x00); wbU32(&s, gcIdx);
     wbStr(&s, "rupa_dispatch"); wbByte(&s, 0x00); wbU32(&s, dispatchIdx);
+    wbStr(&s, "rupa_resume"); wbByte(&s, 0x00); wbU32(&s, resumeIdx);
     wbSection(out, 7, &s);
   }
 
@@ -898,6 +993,32 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
     wbU32(&s, dataLen);
     if (dataLen) wbBytes(&s, data, dataLen);
     wbSection(out, 11, &s);
+  }
+
+  /* custom section "name": nama fungsi user + wrapper agar stack trace
+   * wasmtime/browser menyebut nama Rupa, bukan hanya indeks fungsi. */
+  {
+    static const char *wrapperNames[7] = {
+        "_start", "rupa_start", "rupa_alloc", "rupa_free",
+        "rupa_gc", "rupa_dispatch", "rupa_resume"};
+    WBuf sub; wbInit(&sub);
+    wbU32(&sub, fnCount + 7);
+    uint32_t k = 0;
+    for (IRFunction *f = ir->first_function; f; f = f->next, k++) {
+      wbU32(&sub, USER_BASE + k);
+      wbStr(&sub, f->name ? f->name : "__anon");
+    }
+    for (uint32_t w = 0; w < 7; w++) {
+      wbU32(&sub, USER_BASE + fnCount + w);
+      wbStr(&sub, wrapperNames[w]);
+    }
+    WBuf s; wbInit(&s);
+    wbStr(&s, "name");
+    wbByte(&s, 1); /* subsection: function names */
+    wbU32(&s, (uint32_t)sub.len);
+    wbBytes(&s, sub.data, sub.len);
+    wbFree(&sub);
+    wbSection(out, 0, &s);
   }
 
   free(data);

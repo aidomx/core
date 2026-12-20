@@ -349,8 +349,7 @@ static const char *kRuntimePrelude =
 "  if (s.p && s.len) fwrite(s.p, 1, s.len, out);\n"
 "  free(s.p);\n"
 "}\n"
-"static Val rt_print(int argc, Val *args, int newline) {\n"
-"  FILE *out = stdout;\n"
+"static Val rt_print(int argc, Val *args, int newline, FILE *out) {\n"
 "  int i = 0;\n"
 "  const char *fmt = NULL;\n"
 "  int specs = 0;\n"
@@ -1222,6 +1221,7 @@ static bool typeCheckTag(const char *typeName, int *tagOut) {
   if (!strcmp(typeName, "boolean")) { *tagOut = 2; return true; }
   if (!strcmp(typeName, "string")) { *tagOut = 3; return true; }
   if (!strcmp(typeName, "decimal")) { *tagOut = 6; return true; }
+  if (!strcmp(typeName, "object")) { *tagOut = 5; return true; }
   return false;
 }
 
@@ -1249,6 +1249,17 @@ static bool findFunctionIndex(IRModule *ir, const char *name, int *idxOut) {
       return true;
     }
   }
+  return false;
+}
+
+static bool fnAssignsNameC(IRFunction *fn, const char *name) {
+  if (!fn || !name) return false;
+  for (IRBlock *bl = fn->first_block; bl; bl = bl->next)
+    for (IRInstruction *in = bl->first; in; in = in->next) {
+      if (in->op != IR_STORE) continue;
+      IRValue *t = in->data.store.target;
+      if (t && t->data.name && !strcmp(t->data.name, name)) return true;
+    }
   return false;
 }
 
@@ -1507,7 +1518,7 @@ static void emitFunction(CBuf *out, IRModule *ir, IRFunction *fn, int fnIdx,
         if (!findFunctionIndex(ir, cname, &cidx)) {
           cErrSet(err,
                   "wasm-c backend: opcode 'interp' di fungsi '%s' belum didukung "
-                  "(class / struct / module)",
+                  "(di luar subset IR murni: sizeof/try/async/destructure/stdlib)",
                   fname);
           break;
         }
@@ -1524,10 +1535,28 @@ static void emitFunction(CBuf *out, IRModule *ir, IRFunction *fn, int fnIdx,
         cbFree(&expr);
         break;
       }
+      case IR_STRSLOT_GET: {
+        /* String slot di Track A = nilai Val langsung (tanpa handle GC). */
+        CBuf val;
+        cbInit(&val);
+        emitValueExpr(&val, &map, i->data.strslot_get.pointer, err, fname);
+        emitAssign(out, &map, i->result, NULL, false,
+                   val.data ? val.data : "v_null()", err, fname);
+        cbFree(&val);
+        break;
+      }
+      case IR_STRSLOT_SET: {
+        /* Nilai string langsung tersimpan di sel variabel. */
+        CBuf val;
+        cbInit(&val);
+        emitValueExpr(&val, &map, i->data.strslot_set.value, err, fname);
+        emitAssign(out, &map, i->data.strslot_set.pointer, NULL, false,
+                   val.data ? val.data : "v_null()", err, fname);
+        cbFree(&val);
+        break;
+      }
       case IR_REALLOC:
       case IR_FREE:
-      case IR_STRSLOT_GET:
-      case IR_STRSLOT_SET:
         cErrSet(err,
                 "wasm-c backend: opcode '%s' di fungsi '%s' belum didukung",
                 opName(i->op), fname);
@@ -1669,20 +1698,38 @@ static void emitFunction(CBuf *out, IRModule *ir, IRFunction *fn, int fnIdx,
           break;
         }
         if (!strcmp(cname, "print") || !strcmp(cname, "println")) {
+          size_t firstArg = 0;
+          const char *fdExpr = "stdout";
+          if (argc >= 1) {
+            IRValue *a0 = i->data.call.args[0];
+            if (a0 && a0->data.name &&
+                (a0->kind == IR_VALUE_LOCAL ||
+                 a0->kind == IR_VALUE_GLOBAL ||
+                 a0->kind == IR_VALUE_PARAM) &&
+                (!strcmp(a0->data.name, "stdout") ||
+                 !strcmp(a0->data.name, "stderr")) &&
+                !fnAssignsNameC(fn, a0->data.name)) {
+              firstArg = 1;
+              fdExpr = !strcmp(a0->data.name, "stderr") ? "stderr" : "stdout";
+            }
+          }
+          size_t msgc = argc - firstArg;
           CBuf call;
           cbInit(&call);
-          cbAppendf(&call, "rt_print(%zu, ", argc);
-          if (argc == 0) {
+          cbAppendf(&call, "rt_print(%zu, ", msgc);
+          if (msgc == 0) {
             cbAppend(&call, "NULL");
           } else {
             cbAppend(&call, "(Val[]){");
-            for (size_t a = 0; a < argc; a++) {
+            for (size_t a = 0; a < msgc; a++) {
               if (a) cbAppend(&call, ", ");
-              cbAppend(&call, argExprs[a].data ? argExprs[a].data : "v_null()");
+              CBuf *e = &argExprs[firstArg + a];
+              cbAppend(&call, e->data ? e->data : "v_null()");
             }
             cbAppend(&call, "}");
           }
-          cbAppendf(&call, ", %d)", !strcmp(cname, "println") ? 1 : 0);
+          cbAppendf(&call, ", %d, %s)",
+                    !strcmp(cname, "println") ? 1 : 0, fdExpr);
           if (i->result) {
             emitAssign(out, &map, i->result, NULL, false,
                        call.data ? call.data : "v_null()", err, fname);

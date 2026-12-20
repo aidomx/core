@@ -289,6 +289,13 @@ void collectConstsFunc(ConstList *cl, IRFunction *fn) {
       case IR_CAST:
         collectConstsValue(cl, i->data.cast.value);
         break;
+      case IR_STRSLOT_GET:
+        collectConstsValue(cl, i->data.strslot_get.pointer);
+        break;
+      case IR_STRSLOT_SET:
+        collectConstsValue(cl, i->data.strslot_set.pointer);
+        collectConstsValue(cl, i->data.strslot_set.value);
+        break;
       default:
         break;
       }

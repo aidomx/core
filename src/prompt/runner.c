@@ -417,6 +417,8 @@ int run(const char *paths[], int length) {
   const char *index = paths[1];
   const char *output = NULL;
   const char *targetName = NULL;
+  const char *backendName = NULL;
+  bool noCc = false;
   char ccFlags[256] = "";
   bool hasOptFlag = false;
 
@@ -458,6 +460,27 @@ int run(const char *paths[], int length) {
       }
       continue;
     }
+    if (!optionsDone && !strcmp(paths[i], "--no-cc")) {
+      noCc = true;
+      continue;
+    }
+    if (!optionsDone && !strncmp(paths[i], "--backend=", 10)) {
+      backendName = paths[i] + 10;
+      if (!*backendName) {
+        fprintf(stderr, "rupa: --backend requires a name (mis. wasm)\n");
+        return 1;
+      }
+      continue;
+    }
+    if (!optionsDone && !strcmp(paths[i], "--backend")) {
+      if (i + 1 >= length || !paths[i + 1] || !*paths[i + 1]) {
+        fprintf(stderr, "rupa: --backend requires a name (mis. wasm)\n");
+        return 1;
+      }
+      backendName = paths[i + 1];
+      i++;
+      continue;
+    }
     if (!optionsDone && runnerIsCompileFlag(paths[i])) {
       size_t used = strlen(ccFlags);
       int need = snprintf(ccFlags + used, sizeof(ccFlags) - used,
@@ -476,6 +499,23 @@ int run(const char *paths[], int length) {
     progArgs[progArgc++] = paths[i];
   }
 
+  if (backendName) {
+    if (targetName && strcmp(targetName, backendName) != 0) {
+      fprintf(stderr, "rupa: --target %s conflicts with --backend=%s\n",
+              targetName, backendName);
+      return 1;
+    }
+    targetName = backendName;
+  }
+  if (noCc) {
+    if (targetName && strcmp(targetName, "wasm32") != 0 &&
+        strcmp(targetName, "wasm") != 0) {
+      fprintf(stderr,
+              "rupa: --no-cc hanya untuk target wasm32 (Track B, tanpa C compiler)\n");
+      return 1;
+    }
+    if (!targetName) targetName = "wasm32";
+  }
   BackendKind backend = BACKEND_C;
   if (targetName) {
     bool targetOk = false;

@@ -18,6 +18,9 @@ void builderInit(IRBuilder *b, Node *ast, IRModule *module) {
   memset(b, 0, sizeof(*b));
   b->astRef = ast;
   b->module = module;
+  b->namePrefix = "";
+  const char *src = getSourceFilePath();
+  if (src && *src) b->sourcePath = gcstrdup(src);
 }
 
 IRValue *cacheOp(IRBuilder *b, int id, IRValue *value) {
@@ -165,7 +168,15 @@ IRValue *emitBinary(IRBuilder *b, IROpcode op, IRValue *l, IRValue *r) {
 }
 
 IRValue *newLocal(IRBuilder *b, const char *name) {
-  IRValue *v = irLocal(nullType(), name);
+  /* Modul yang di-inline memakai prefix nama internal agar slot lokal
+   * dan nama fungsi tidak bertabrakan dengan program utama. */
+  char internal[256];
+  const char *slotName = name;
+  if (b->namePrefix && b->namePrefix[0] && name) {
+    snprintf(internal, sizeof(internal), "%s%s", b->namePrefix, name);
+    slotName = internal;
+  }
+  IRValue *v = irLocal(nullType(), slotName);
   scopeBind(b, name, v);
   return v;
 }

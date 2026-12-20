@@ -32,4 +32,8 @@ bool testLexParse(State *state, const char *path, Buffer **outBuf, Token **outTo
  * binary hasil compile dengan eksekusi interpreter pada file yang sama. */
 void testCodegen(const char *paths[], int length);
 
+/* test_wasm.c — compile file via backend WASM (Track B/A), jalankan
+ * dengan wasmtime, bandingkan stdout + exit code dengan interpreter. */
+void testWasm(const char *paths[], int length);
+
 #endif /* RUPA_PROMPT_TEST_INTERNAL_H */

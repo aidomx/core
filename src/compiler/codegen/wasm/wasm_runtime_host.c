@@ -231,3 +231,35 @@ void buildQueueMicrotask(WBuf *b) {
   opLocalGet(b, hid);
   opCall(b, IMP_QUEUE_MICROTASK);
 }
+
+/* H_NET_FETCH: (dst, vUrl, vHandler)->(); number request id.
+ * Handler dipanggil host lewat export `rupa_resume(id, status, ptr, len)`
+ * dengan dua argumen: status HTTP (number) dan body (string). */
+void buildNetFetch(WBuf *b) {
+  uint32_t pair = 3, cell = 4, hid = 5;
+  hostTextPair(b, 1, pair);
+  hostStoreHandler(b, 2, cell, hid);
+  opLocalGet(b, 0);
+  opI32Const(b, TAG_NUM);
+  opStoreI32(b, 0);
+  opLocalGet(b, 0);
+  opI32Const(b, 0);
+  opStoreI32(b, 4);
+  opLocalGet(b, 0);
+  opI32Const(b, 8);
+  opI32Add(b);
+  opLocalGet(b, pair);
+  opLoadI32(b, 0);
+  opLocalGet(b, pair);
+  opLoadI32(b, 4);
+  opLocalGet(b, hid);
+  opCall(b, IMP_NET_FETCH);
+  opI64ExtendI32U(b);
+  opStoreI64(b, 0);
+}
+
+/* H_NET_ABORT: (vRequestId)->(); batalkan request net_fetch aktif. */
+void buildNetAbort(WBuf *b) {
+  emitHandle(b, 0);
+  opCall(b, IMP_NET_ABORT);
+}

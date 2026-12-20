@@ -521,6 +521,8 @@ static const HostBuiltin hostBuiltins[] = {
     {"domScrollIntoView", 60, 1, false},
     {"domBatchBegin", 61, 0, false},
     {"domBatchEnd", 62, 0, false},
+    {"netFetch", 63, 2, true},
+    {"netAbort", 64, 1, false},
     {"navPush", 46, 1, false},
     {"navReplace", 47, 1, false},
     {"navCurrent", 48, 0, true},
@@ -537,6 +539,19 @@ static bool isHostBuiltin(const char *name, size_t argc, uint32_t *helperOut,
     if (hasResultOut) *hasResultOut = h->hasResult;
     return true;
   }
+  return false;
+}
+
+/* Apakah fungsi pernah men-store ke nama ini? Dipakai untuk membedakan
+ * binding `stdout`/`stderr` bawaan host dari variabel pengguna bernama sama. */
+static bool fnAssignsName(IRFunction *fn, const char *name) {
+  if (!fn || !name) return false;
+  for (IRBlock *bl = fn->first_block; bl; bl = bl->next)
+    for (IRInstruction *in = bl->first; in; in = in->next) {
+      if (in->op != IR_STORE) continue;
+      IRValue *t = in->data.store.target;
+      if (t && t->data.name && !strcmp(t->data.name, name)) return true;
+    }
   return false;
 }
 
@@ -822,6 +837,9 @@ void emitFunction(Cg *cg, IRFunction *fn, uint32_t fnIdx, bool isEntry,
         } else if (!strcmp(tn, "string")) {
           expected = TAG_STR; msgAddr = cg->rt.addrErrString;
           msgLen = cg->rt.lenErrString;
+        } else if (!strcmp(tn, "object")) {
+          expected = TAG_OBJ; msgAddr = cg->rt.addrErrString;
+          msgLen = cg->rt.lenErrString;
         } else {
           cgErrSet(err,
                    "wasm backend: check tipe '%s' di fungsi '%s' belum "
@@ -872,22 +890,43 @@ void emitFunction(Cg *cg, IRFunction *fn, uint32_t fnIdx, bool isEntry,
         uint32_t helperIdx = 0;
         bool hasResult = false;
         if (!strcmp(cname, "print") || !strcmp(cname, "println")) {
-          if (argc > fm.maxCallArgs) {
+          /* Pola 4 stream target: print(stdout, ...) / print(stderr, ...).
+           * Binding bawaan tidak pernah di-store di fungsi; arg pertama
+           * stream dikonsumsi sebagai fd dan sisanya jadi arg print. */
+          size_t firstArg = 0;
+          int32_t fd = 1;
+          if (argc >= 1) {
+            IRValue *a0 = i->data.call.args[0];
+            if (a0 && a0->data.name &&
+                (a0->kind == IR_VALUE_LOCAL ||
+                 a0->kind == IR_VALUE_GLOBAL ||
+                 a0->kind == IR_VALUE_PARAM) &&
+                (!strcmp(a0->data.name, "stdout") ||
+                 !strcmp(a0->data.name, "stderr")) &&
+                !fnAssignsName(fn, a0->data.name)) {
+              firstArg = 1;
+              fd = !strcmp(a0->data.name, "stderr") ? 2 : 1;
+            }
+          }
+          size_t msgc = argc - firstArg;
+          if (msgc > fm.maxCallArgs) {
             cgErrSet(err,
                      "wasm backend: call '%s' dengan %zu argumen melebihi "
                      "batas frame di fungsi '%s'",
-                     cname, argc, fnName);
+                     cname, msgc, fnName);
             break;
           }
-          for (size_t a = 0; a < argc; a++) {
+          for (size_t a = 0; a < msgc; a++) {
             opLocalGet(&b, baseLocal);
             opI32Const(&b, (int32_t)(scratchOff + a * 4));
             opI32Add(&b);
-            emitValPtr(cg, &b, &fm, baseLocal, i->data.call.args[a], err,
-                       fnName);
+            emitValPtr(cg, &b, &fm, baseLocal,
+                       i->data.call.args[firstArg + a], err, fnName);
             opStoreI32(&b, 0);
           }
-          opI32Const(&b, (int32_t)argc);
+          opI32Const(&b, fd);
+          opGlobalSet(&b, 5);
+          opI32Const(&b, (int32_t)msgc);
           opLocalGet(&b, baseLocal);
           opI32Const(&b, (int32_t)scratchOff);
           opI32Add(&b);
@@ -1195,7 +1234,7 @@ void emitFunction(Cg *cg, IRFunction *fn, uint32_t fnIdx, bool isEntry,
         if (tix < 0) {
           cgErrSet(err,
                    "wasm backend: opcode 'interp' di fungsi '%s' belum didukung "
-                   "(class / struct / module)",
+                   "(di luar subset IR murni: sizeof/try/async/destructure/stdlib)",
                    fnName);
           break;
         }
@@ -1205,8 +1244,23 @@ void emitFunction(Cg *cg, IRFunction *fn, uint32_t fnIdx, bool isEntry,
                          envCount > 0 ? envLocal : UINT32_MAX, err, fnName);
         break;
       }
+      case IR_STRSLOT_GET:
+        /* Read-through string slot: di Track B string adalah nilai TAG_STR
+         * langsung (tanpa handle GC), jadi baca slot = salin nilainya. */
+        emitCopyCell(&b, cg, &fm, baseLocal, i->result,
+                     i->data.strslot_get.pointer, err, fnName);
+        emitPresenceMark(&b, &fm, baseLocal, i->result);
+        break;
+      case IR_STRSLOT_SET:
+        /* Write-through slot: di Track B string adalah nilai langsung,
+         * jadi tulis nilai ke sel variabel (jika handle tidak ada). */
+        emitCopyCell(&b, cg, &fm, baseLocal,
+                     i->data.strslot_set.pointer,
+                     i->data.strslot_set.value, err, fnName);
+        emitPresenceMark(&b, &fm, baseLocal,
+                         i->data.strslot_set.pointer);
+        break;
       case IR_REALLOC: case IR_FREE:
-      case IR_STRSLOT_GET: case IR_STRSLOT_SET:
         cgErrSet(err,
                  "wasm backend: opcode '%s' di fungsi '%s' belum didukung",
                  irOpName2(i->op), fnName);

@@ -417,8 +417,12 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
          * irStore berikutnya di jalur normal melakukan rebind. */
         RuntimeValue ptr = machineGetFast(&frame, i->data.strslot_set.pointer);
         RuntimeValue val = machineGetFast(&frame, i->data.strslot_set.value);
-        if (ptr.type == VALUE_PTR && ptr.as.ptr)
-          memoryStringSlotWrite("", ptr.as.ptr, val, frame.error);
+        bool wrote = ptr.type == VALUE_PTR && ptr.as.ptr &&
+                     memoryStringSlotWrite("", ptr.as.ptr, val, frame.error);
+        /* Bukan handle string / RHS handle bertipe lain: rebind variabel
+         * ke nilai baru (komentar kontrak di atas). */
+        if (!wrote)
+          machineSetFast(&frame, i->data.strslot_set.pointer, val);
         break;
       }
       case IR_PROBE_ABSENT: {

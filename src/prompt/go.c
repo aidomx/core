@@ -131,6 +131,7 @@ typedef struct GoOptions {
   const char *target; /* dari argumen — menimpa .spec */
   const char *mode;   /* "dev" / "build" (design: Dev or build) */
   bool detail;        /* -d */
+  bool auditJs;       /* --audit-js: gagal bila source punya file JS */
   bool haveTarget;
 } GoOptions;
 
@@ -1189,8 +1190,42 @@ static bool goWriteFileAtomic(const char *path, const void *data, size_t len) {
   return true;
 }
 
+/* Nama file source JavaScript aplikasi yang dilarang (Level A). */
+static bool goAuditJsExt(const char *name) {
+  const char *dot = name ? strrchr(name, '.') : NULL;
+  if (!dot) return false;
+  return !strcmp(dot, ".js") || !strcmp(dot, ".mjs") || !strcmp(dot, ".cjs");
+}
+
+static void goAuditScanDir(const char *dir, int depth, int *count) {
+  if (depth > 12) return;
+  DIR *d = opendir(dir);
+  if (!d) return;
+  struct dirent *e;
+  while ((e = readdir(d)) != NULL) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    if (!strcmp(e->d_name, ".git") || !strcmp(e->d_name, "node_modules") ||
+        !strcmp(e->d_name, "dist"))
+      continue;
+    char path[PATH_MAX * 2];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+    if (n < 0 || (size_t)n >= sizeof(path)) continue;
+    struct stat st;
+    if (stat(path, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) goAuditScanDir(path, depth + 1, count);
+    else if (S_ISREG(st.st_mode) && goAuditJsExt(e->d_name)) (*count)++;
+  }
+  closedir(d);
+}
+
+/* Bridge generated tidak boleh memuat eval/Function (keamanan Level A). */
+static bool goBridgeUnsafe(const char *tpl) {
+  return strstr(tpl, "eval(") != NULL || strstr(tpl, "new Function") != NULL ||
+         strstr(tpl, "Function(") != NULL;
+}
+
 static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
-                      bool dev, bool quiet) {
+                      bool dev, bool quiet, bool strictAudit) {
   (void)spec;
   if (!entry || !*entry) {
     fprintf(stderr, "rupa go: entry Rupa tidak ditemukan untuk build web wasm\n");
@@ -1207,17 +1242,6 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
   snprintf(indexPath, sizeof(indexPath), "%s/index.html", dest);
   snprintf(manifestPath, sizeof(manifestPath), "%s/manifest.json", dest);
 
-  if (goCompileWasmEntry(entry, wasmTmp) != 0) {
-    fprintf(stderr, "rupa go: gagal compile wasm: %s\n", entry);
-    remove(wasmTmp);
-    return 1;
-  }
-  if (rename(wasmTmp, wasmPath) != 0) {
-    fprintf(stderr, "rupa go: gagal menulis %s\n", wasmPath);
-    remove(wasmTmp);
-    return 1;
-  }
-
   char *tpl = goLoadHostTemplate();
   if (!tpl) {
     fprintf(stderr,
@@ -1225,6 +1249,27 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
             "(runtime/web/host.js.template; set RUPA_WEB_TEMPLATE)\n");
     return 1;
   }
+  if (goBridgeUnsafe(tpl)) {
+    fprintf(stderr,
+            "rupa go: template bridge memuat eval/Function (dilarang; "
+            "CSP-compatible tanpa eval)\n");
+    free(tpl);
+    return 1;
+  }
+
+  if (goCompileWasmEntry(entry, wasmTmp) != 0) {
+    fprintf(stderr, "rupa go: gagal compile wasm: %s\n", entry);
+    remove(wasmTmp);
+    free(tpl);
+    return 1;
+  }
+  if (rename(wasmTmp, wasmPath) != 0) {
+    fprintf(stderr, "rupa go: gagal menulis %s\n", wasmPath);
+    remove(wasmTmp);
+    free(tpl);
+    return 1;
+  }
+
   bool wroteBridge = goWriteFileAtomic(bridgePath, tpl, strlen(tpl));
   size_t bridgeBytes = strlen(tpl);
   free(tpl);
@@ -1261,6 +1306,10 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
   uint64_t buildId = wasmData ? goFnv1a(wasmData, wasmBytes) : 0;
   free(wasmData);
 
+  int sourceJs = 0;
+  const char *auditRoot = goProjectRoot();
+  goAuditScanDir(auditRoot && *auditRoot ? auditRoot : ".", 0, &sourceJs);
+
   char manifest[512];
   int mlen = snprintf(
       manifest, sizeof(manifest),
@@ -1274,11 +1323,11 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
       "  \"build\": \"%016llx\",\n"
       "  \"dev\": %s,\n"
       "  \"reload\": %s,\n"
-      "  \"source_js\": 0,\n"
+      "  \"source_js\": %d,\n"
       "  \"generated_js\": 1\n"
       "}\n",
       wasmBytes, bridgeBytes, (unsigned long long)buildId,
-      dev ? "true" : "false", dev ? "true" : "false");
+      dev ? "true" : "false", dev ? "true" : "false", sourceJs);
   if (mlen < 0 || !goWriteFileAtomic(manifestPath, manifest, (size_t)mlen)) {
     fprintf(stderr, "rupa go: gagal menulis %s\n", manifestPath);
     return 1;
@@ -1289,10 +1338,15 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
            (unsigned long long)buildId);
     printf("web: %zu bytes rupa-host.js (generated bridge)\n", bridgeBytes);
     printf("web: index.html + manifest.json -> %s\n", dest);
-    printf("audit: source js files : 0\n");
+    printf("audit: source js files : %d\n", sourceJs);
     printf("audit: generated bridge: rupa-host.js\n");
-    printf("audit: status : PASS (0%% JavaScript aplikasi)\n");
+    if (sourceJs > 0)
+      printf("audit: status : FAIL (%d file JavaScript aplikasi di source)\n",
+             sourceJs);
+    else
+      printf("audit: status : PASS (0%% JavaScript aplikasi)\n");
   }
+  if (strictAudit && sourceJs > 0) return 1;
   return 0;
 }
 
@@ -1370,7 +1424,7 @@ static void *goWasmWatchThread(void *arg) {
     if (settled != now || c3 != c2) continue;
     printf("watch: sumber berubah — rebuild\n");
     fflush(stdout);
-    if (goWasmEmit(w->spec, w->entry, w->dest, true, true) == 0)
+    if (goWasmEmit(w->spec, w->entry, w->dest, true, true, false) == 0)
       printf("watch: rebuild selesai — browser reload otomatis\n");
     else
       fprintf(stderr, "watch: rebuild gagal — output lama tetap dipakai\n");
@@ -1426,7 +1480,8 @@ static void goHelp(void) {
   printf("    - port: 8000\n");
   printf("    - protocol: http\n\n");
   printf("Options:\n");
-  printf("  -d    show detail error saat proses compile\n");
+  printf("  -d          show detail error saat proses compile\n");
+  printf("  --audit-js  audit 0%% JavaScript aplikasi (gagal bila source punya .js)\n");
 }
 
 int goCompile(const char *paths[], int length) {
@@ -1443,6 +1498,10 @@ int goCompile(const char *paths[], int length) {
     }
     if (!strcmp(a, "-d")) {
       opt.detail = true;
+      continue;
+    }
+    if (!strcmp(a, "--audit-js")) {
+      opt.auditJs = true;
       continue;
     }
     if (!strcmp(a, "dev") || !strcmp(a, "build")) {
@@ -1614,7 +1673,7 @@ int goCompile(const char *paths[], int length) {
     }
 
     if (wasmWeb) {
-      return goWasmEmit(&spec, opt.path, buildDest, false, false);
+      return goWasmEmit(&spec, opt.path, buildDest, false, false, opt.auditJs);
     }
 
     bool handled = false;
@@ -1657,7 +1716,7 @@ int goCompile(const char *paths[], int length) {
     if (wasmWeb) {
       char wasmDest[PATH_MAX * 2];
       goBuildDestPath(&spec, wasmDest, sizeof(wasmDest));
-      status = goWasmEmit(&spec, opt.path, wasmDest, true, false);
+      status = goWasmEmit(&spec, opt.path, wasmDest, true, false, opt.auditJs);
       if (status != 0) return status;
       int port = atoi(spec.settings.port ? spec.settings.port : "8000");
       if (port <= 0 || port > 65535) port = 8000;

@@ -71,10 +71,12 @@
 #define IMP_TIMER_SET 27
 #define IMP_TIMER_CLEAR 28
 #define IMP_QUEUE_MICROTASK 29
+#define IMP_NET_FETCH 30
+#define IMP_NET_ABORT 31
 /* Import DOM/platform hanya ditambahkan bila program memakai builtin host*;
  * modul WASI murni tetap bisa dijalankan wasmtime tanpa stub host. Offset
  * ini membuat indeks helper ikut bergeser (2 atau IMP_COUNT import). */
-#define IMP_COUNT 30
+#define IMP_COUNT 32
 #define IMP_WASI_COUNT 2
 
 extern uint32_t gWasmImportBase;
@@ -143,7 +145,9 @@ extern uint32_t gWasmImportBase;
 #define H_DOM_SCROLL (gWasmImportBase + 60)
 #define H_DOM_BATCH_BEGIN (gWasmImportBase + 61)
 #define H_DOM_BATCH_END (gWasmImportBase + 62)
-#define HELPER_COUNT 63
+#define H_NET_FETCH (gWasmImportBase + 63)
+#define H_NET_ABORT (gWasmImportBase + 64)
+#define HELPER_COUNT 65
 #define USER_BASE (gWasmImportBase + HELPER_COUNT)
 
 /* Tabel handler event di heap: dialokasikan saat domOn pertama. */
@@ -442,6 +446,8 @@ void buildRandom(WBuf *b);
 void buildTimerSet(WBuf *b);
 void buildTimerClear(WBuf *b);
 void buildQueueMicrotask(WBuf *b);
+void buildNetFetch(WBuf *b);
+void buildNetAbort(WBuf *b);
 void buildFmtInt(WBuf *b);
 void emitStoreChosenChar(WBuf *b, uint32_t bufLocal, uint32_t idxLocal,
                                 uint32_t upperLocal, int32_t lower,
