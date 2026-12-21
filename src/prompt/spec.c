@@ -1,20 +1,23 @@
 #include <rupa.h>
 
 /**
- * @brief `rupa spec ...` — konfigurasi proyek (.spec) + enkripsi.
+ * @brief `rupa spec ...` — konfigurasi proyek (spec) + enkripsi.
  *
  *   $ rupa spec web | android | software | ios
- *     -> generate .spec.example (plaintext, boleh di-upload)
+ *     -> generate spec.example (plaintext, boleh di-upload)
  *
  *   $ rupa spec -e [sha512|sha256]
- *     -> baca .spec.example, prompt password (hidden, 2x konfirmasi),
- *        tulis .spec terenkripsi. Default algo sha512.
+ *     -> baca spec.example (.spec.example fallback), prompt password
+ *        (hidden, 2x konfirmasi), tulis spec terenkripsi (.spec fallback).
+ *        Default algo sha512.
  *
- * `.spec.example` aman di-upload; `.spec` berisi nilai asli (database,
+ * `spec.example` aman di-upload; `spec` berisi nilai asli (database,
  * host, dsb.) — sebaiknya dienkripsi sebelum ikut repo, kecuali user
- * memang sengaja. Enkripsi: key = hash(password), keystream counter-mode
- * (hash(keyhex || counter)), output hex + header `rupa-spec-enc: <algo>`.
- * `rupa go` membaca .spec terenkripsi dengan prompt password yang sama.
+ * memang sengaja. Nama lama `.spec` / `.spec.example` tetap didukung
+ * agar proyek lama tidak perlu dimigrasi. Enkripsi: key = hash(password),
+ * keystream counter-mode (hash(keyhex || counter)), output hex + header
+ * `rupa-spec-enc: <algo>`. `rupa go` membaca spec terenkripsi dengan
+ * prompt password yang sama.
  */
 
 #if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
@@ -187,32 +190,47 @@ char *specDecryptText(const char *algo, const char *pass, const char *checkHex,
 #endif
 }
 
-/* ==================== .spec.example templates ==================== */
+/* ==================== spec.example templates ==================== */
 
 static const char *specExampleWeb =
+    "root: .\n"
     "name: your app name\n"
     "author: -\n"
     "version: \"1.0\"\n"
     "\n"
     "target: web\n"
+    "wasm: false\n"
     "arch: unknown\n"
     "debug: true\n"
     "release: false\n"
     "domain: example.com\n"
-    "settings:\n"
-    "  - host: 127.0.0.1\n"
-    "  - port: 8000\n"
-    "  - protocol: http\n"
-    "  - dbhost: 127.0.0.1\n"
-    "  - dbport: 5432\n"
-    "  - dbname: app\n"
-    "  - dbuser: -\n"
-    "  - dbpass: -\n"
-    "  - secretKey: -\n"
-    "  - vps:\n"
-    "    - settingan vps\n";
+    "settings: {\n"
+    "  host: \"127.0.0.1\",\n"
+    "  port: 8000,\n"
+    "  protocol: \"http\",\n"
+    "  dbhost: \"127.0.0.1\",\n"
+    "  dbport: 5432,\n"
+    "  dbname: \"app\",\n"
+    "  dbuser: \"-\",\n"
+    "  dbpass: \"-\",\n"
+    "  secretKey: \"-\"\n"
+    "}\n"
+    "\n"
+    "view.engine: rpx\n"
+    "build: \"{root}/dist\"\n"
+    "\n"
+    "hot.reload: true\n"
+    "hot.list: [\n"
+    "  \"app\",\n"
+    "  \"serve.rp\"\n"
+    "]\n"
+    "\n"
+    "alias_paths: {\n"
+    "  \"@app\": \"{root}/app\"\n"
+    "}\n";
 
 static const char *specExampleGeneric =
+    "root: .\n"
     "name: your app name\n"
     "author: -\n"
     "version: \"1.0\"\n"
@@ -221,13 +239,14 @@ static const char *specExampleGeneric =
     "arch: unknown\n"
     "debug: false\n"
     "release: false\n"
-    "settings:\n"
-    "  - dbhost: 127.0.0.1\n"
-    "  - dbport: 5432\n"
-    "  - dbname: app\n"
-    "  - dbuser: -\n"
-    "  - dbpass: -\n"
-    "  - secretKey: -\n";
+    "settings: {\n"
+    "  dbhost: \"127.0.0.1\",\n"
+    "  dbport: 5432,\n"
+    "  dbname: \"app\",\n"
+    "  dbuser: \"-\",\n"
+    "  dbpass: \"-\",\n"
+    "  secretKey: \"-\"\n"
+    "}\n";
 
 static bool specFileExists(const char *path) {
   struct stat st;
@@ -235,16 +254,16 @@ static bool specFileExists(const char *path) {
 }
 
 static bool specWriteExample(const char *target) {
-  if (specFileExists(".spec.example")) {
-    fprintf(stderr, "rupa spec: .spec.example sudah ada — hapus dulu bila ingin regenerasi\n");
+  if (specFileExists("spec.example")) {
+    fprintf(stderr, "rupa spec: spec.example sudah ada — hapus dulu bila ingin regenerasi\n");
     return false;
   }
   const char *body = !strcmp(target, "web")
                          ? specExampleWeb
                          : specExampleGeneric;
-  FILE *fp = fopen(".spec.example", "wb");
+  FILE *fp = fopen("spec.example", "wb");
   if (!fp) {
-    fprintf(stderr, "rupa spec: cannot write .spec.example\n");
+    fprintf(stderr, "rupa spec: cannot write spec.example\n");
     return false;
   }
   for (const char *p = body; *p; p++) {
@@ -258,8 +277,8 @@ static bool specWriteExample(const char *target) {
     }
   }
   fclose(fp);
-  printf("rupa spec: generated .spec.example (target=%s)\n", target);
-  printf("rupa spec: isi nilai asli di sini, lalu 'rupa spec -e' untuk mengenkripsi menjadi .spec\n");
+  printf("rupa spec: generated spec.example (target=%s)\n", target);
+  printf("rupa spec: isi nilai asli di sini, lalu 'rupa spec -e' untuk mengenkripsi menjadi spec\n");
   return true;
 }
 
@@ -296,9 +315,20 @@ static bool specEncrypt(const char *algo) {
     fprintf(stderr, "rupa spec: unknown algo '%s' (sha512, sha256)\n", algo);
     return false;
   }
-  char *plain = specReadAll(".spec.example");
+  const char *examplePath = specFileExists("spec.example") ? "spec.example"
+                            : specFileExists(".spec.example") ? ".spec.example"
+                                                              : NULL;
+  if (!examplePath) {
+    fprintf(stderr,
+            "rupa spec: spec.example (atau .spec.example) tidak ada — "
+            "jalankan 'rupa spec <target>' dulu\n");
+    return false;
+  }
+  /* Nama keluaran mengikuti gaya sumber: visible -> spec, legacy -> .spec. */
+  const char *targetPath = !strcmp(examplePath, "spec.example") ? "spec" : ".spec";
+  char *plain = specReadAll(examplePath);
   if (!plain) {
-    fprintf(stderr, "rupa spec: .spec.example tidak ada — jalankan 'rupa spec <target>' dulu\n");
+    fprintf(stderr, "rupa spec: %s tidak bisa dibaca\n", examplePath);
     return false;
   }
 
@@ -369,9 +399,9 @@ static bool specEncrypt(const char *algo) {
   memset(plain, 0, len);
   free(plain);
 
-  FILE *fp = fopen(".spec", "wb");
+  FILE *fp = fopen(targetPath, "wb");
   if (!fp) {
-    fprintf(stderr, "rupa spec: cannot write .spec\n");
+    fprintf(stderr, "rupa spec: cannot write %s\n", targetPath);
     free(hex);
     return false;
   }
@@ -379,29 +409,39 @@ static bool specEncrypt(const char *algo) {
   fclose(fp);
   free(hex);
 
-  printf("rupa spec: .spec terenkripsi (%s)\n", algo);
-  printf("rupa spec: .spec.example tetap plaintext — keduanya boleh di-upload;\n");
-  printf("rupa spec: bila .spec berisi kredensial asli (database), enkripsi dulu sebelum upload\n");
+  printf("rupa spec: %s terenkripsi (%s)\n", targetPath, algo);
+  printf("rupa spec: %s tetap plaintext — keduanya boleh di-upload;\n", examplePath);
+  printf("rupa spec: bila %s berisi kredensial asli (database), enkripsi dulu sebelum upload\n",
+         targetPath);
   return true;
 #endif
 }
 
 /* ==================== decrypt (spec -d) ==================== */
 
-/* Baca .spec terenkripsi, prompt password sekali, tulis kembali
- * .spec.example (plaintext). Menimpa hanya dengan konfirmasi. */
+/* Baca spec terenkripsi (fallback .spec), prompt password sekali, tulis
+ * kembali spec.example (fallback .spec.example). Bila target sudah ada,
+ * hasilnya ke '<target>.out' agar tidak menimpa tanpa disadari. */
 static bool specDecrypt(void) {
 #if !SPEC_CRYPTO_AVAILABLE
   fprintf(stderr, "rupa spec: dekripsi tidak tersedia di platform ini\n");
   return false;
 #else
-  char *content = specReadAll(".spec");
+  const char *encPath = specFileExists("spec") ? "spec"
+                        : specFileExists(".spec") ? ".spec"
+                                                  : NULL;
+  if (!encPath) {
+    fprintf(stderr, "rupa spec: spec (atau .spec) tidak ada\n");
+    return false;
+  }
+  char *content = specReadAll(encPath);
   if (!content) {
-    fprintf(stderr, "rupa spec: .spec tidak ada\n");
+    fprintf(stderr, "rupa spec: %s tidak bisa dibaca\n", encPath);
     return false;
   }
   if (strncmp(content, "rupa-spec-enc:", 14) != 0) {
-    fprintf(stderr, "rupa spec: .spec bukan output 'rupa spec -e' (tanpa header)\n");
+    fprintf(stderr, "rupa spec: %s bukan output 'rupa spec -e' (tanpa header)\n",
+            encPath);
     free(content);
     return false;
   }
@@ -413,7 +453,7 @@ static bool specDecrypt(void) {
   }
   const char *cur = strchr(content, '\n');
   if (!cur) {
-    fprintf(stderr, "rupa spec: .spec tidak berisi payload\n");
+    fprintf(stderr, "rupa spec: %s tidak berisi payload\n", encPath);
     free(content);
     return false;
   }
@@ -423,7 +463,7 @@ static bool specDecrypt(void) {
     checkHex = cur + 7;
     cur = strchr(cur, '\n');
     if (!cur) {
-      fprintf(stderr, "rupa spec: .spec tidak berisi payload\n");
+      fprintf(stderr, "rupa spec: %s tidak berisi payload\n", encPath);
       free(content);
       return false;
     }
@@ -450,10 +490,17 @@ static bool specDecrypt(void) {
     return false;
   }
 
-  /* .spec.example sudah ada -> tulis .spec.example.out saja, biar user
-   * yang memutuskan menimpa. */
-  const char *outPath = ".spec.example";
-  if (specFileExists(outPath)) outPath = ".spec.example.out";
+  /* Nama keluaran mengikuti gaya sumber: visible -> spec.example,
+   * legacy -> .spec.example. Bila sudah ada -> '<nama>.out' saja, biar
+   * user yang memutuskan menimpa. */
+  char baseOut[32];
+  char outPath[64];
+  snprintf(baseOut, sizeof(baseOut), "%s",
+           !strcmp(encPath, "spec") ? "spec.example" : ".spec.example");
+  snprintf(outPath, sizeof(outPath), "%s", baseOut);
+  if (specFileExists(outPath)) {
+    snprintf(outPath, sizeof(outPath), "%s.out", baseOut);
+  }
   FILE *fp = fopen(outPath, "wb");
   if (!fp) {
     fprintf(stderr, "rupa spec: cannot write %s\n", outPath);
@@ -473,15 +520,15 @@ static bool specDecrypt(void) {
 
 static void specHelp(void) {
   printf("Usage: rupa spec <target> | rupa spec -e [algo] | rupa spec -d\n\n");
-  printf("  spec <target>        generate .spec.example (web, android, software, ios)\n");
-  printf("  spec -e [algo]       enkripsi .spec.example menjadi .spec\n");
-  printf("                       (default algo sha512; prompt password hidden)\n");
-  printf("  spec -d              decrypt .spec kembali ke .spec.example\n");
-  printf("                       (prompt password hidden)\n\n");
-  printf(".spec.example: plaintext, aman di-upload.\n");
-  printf(".spec        : versi terenkripsi — aman untuk kredensial (database, host);\n");
-  printf("               upload bentuk encrypted atau tidak, terserah Anda.\n");
-  printf("'rupa go' membaca .spec terenkripsi dengan prompt password.\n");
+  printf("  spec <target>        generate spec.example (web, android, software, ios)\n");
+  printf("  spec -e [algo]       enkripsi spec.example menjadi spec\n");
+  printf("                       (fallback .spec.example -> .spec; default sha512)\n");
+  printf("  spec -d              decrypt spec kembali ke spec.example\n");
+  printf("                       (fallback .spec -> .spec.example; prompt password hidden)\n\n");
+  printf("spec.example: plaintext, aman di-upload.\n");
+  printf("spec        : versi terenkripsi — aman untuk kredensial (database, host);\n");
+  printf("              upload bentuk encrypted atau tidak, terserah Anda.\n");
+  printf("'rupa go' membaca spec (atau .spec) terenkripsi dengan prompt password.\n");
 }
 
 int specCommand(const char *paths[], int length) {

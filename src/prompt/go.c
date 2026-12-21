@@ -653,17 +653,29 @@ static void goSpecParseText(GoSpec *c, const char *text) {
 
 static void goSpecResolveRoot(GoSpec *c, const char *specDir);
 
+/* Cari file konfigurasi di satu direktori: `spec` (visible, utama) lalu
+ * `.spec` (legacy, tetap didukung). Return true bila ketemu. */
+static bool goSpecFindInDir(const char *dir, char *out, size_t cap) {
+  static const char *names[] = {"spec", ".spec"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    int n = snprintf(out, cap, "%s/%s", dir, names[i]);
+    if (n < 0 || (size_t)n >= cap) continue;
+    struct stat st;
+    if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) return true;
+  }
+  return false;
+}
+
 static GoSpec goSpecLoad(void) {
   GoSpec c = goSpecDefaults();
   char cwd[PATH_MAX];
   if (!getcwd(cwd, sizeof(cwd))) return c;
 
-  /* Walk-up cari .spec (pola fmtLoadConfig). */
+  /* Walk-up cari spec/.spec (pola fmtLoadConfig). */
   char configPath[PATH_MAX + 16];
   char *dir = cwd;
   for (;;) {
-    snprintf(configPath, sizeof(configPath), "%s/.spec", dir);
-    if (goFileExists(configPath)) break;
+    if (goSpecFindInDir(dir, configPath, sizeof(configPath))) break;
     if (strcmp(dir, "/") == 0) return c;
     char *slash = strrchr(dir, '/');
     if (!slash) return c;
@@ -683,20 +695,20 @@ static GoSpec goSpecLoad(void) {
   char *content = goReadAllFile(configPath);
   if (!content) return c;
 
-  /* .spec terenkripsi (rupa spec -e): header + hex. Prompt password,
+  /* spec/.spec terenkripsi (rupa spec -e): header + hex. Prompt password,
    * decrypt penuh sebelum parse. Password salah = gagal jalan
    * (kredensial database tidak boleh dijawab dengan defaults). */
   if (!strncmp(content, "rupa-spec-enc:", 14)) {
     char algo[32] = {0};
     if (sscanf(content + 14, "%31s", algo) != 1) {
-      fprintf(stderr, "rupa go: .spec terenkripsi tapi header algo tidak valid\n");
+      fprintf(stderr, "rupa go: spec terenkripsi tapi header algo tidak valid\n");
       c.encryptedFailed = true;
       free(content);
       return c;
     }
     const char *hex = strchr(content, '\n');
     if (!hex) {
-      fprintf(stderr, "rupa go: .spec terenkripsi tidak berisi payload\n");
+      fprintf(stderr, "rupa go: spec terenkripsi tidak berisi payload\n");
       c.encryptedFailed = true;
       free(content);
       return c;
@@ -708,7 +720,7 @@ static GoSpec goSpecLoad(void) {
       checkHex = hex + 7;
       const char *nl = strchr(hex, '\n');
       if (!nl) {
-        fprintf(stderr, "rupa go: .spec terenkripsi tidak berisi payload\n");
+        fprintf(stderr, "rupa go: spec terenkripsi tidak berisi payload\n");
         c.encryptedFailed = true;
         free(content);
         return c;
@@ -717,7 +729,7 @@ static GoSpec goSpecLoad(void) {
     }
     char pass[256];
     if (!specPromptPassword("spec password: ", pass, sizeof(pass)) || !*pass) {
-      fprintf(stderr, "rupa go: password kosong — .spec terenkripsi tidak dibuka\n");
+      fprintf(stderr, "rupa go: password kosong — spec terenkripsi tidak dibuka\n");
       c.encryptedFailed = true;
       free(content);
       return c;
@@ -727,7 +739,7 @@ static GoSpec goSpecLoad(void) {
     free(content);
     if (!plain) {
       fprintf(stderr,
-              "rupa go: decrypt gagal (password salah / .spec bukan output 'rupa spec -e')\n");
+              "rupa go: decrypt gagal (password salah / spec bukan output 'rupa spec -e')\n");
       c.encryptedFailed = true;
       return c;
     }
@@ -1128,13 +1140,54 @@ static int goCompileWasmEntry(const char *path, const char *output) {
   return status;
 }
 
-/* Cari template bridge: env RUPA_WEB_TEMPLATE, relatif cwd, lalu relatif
- * binary (bin/rupa -> ../runtime/web/host.js.template). */
+/* Cari template bridge: env RUPA_WEB_TEMPLATE, lalu asset yang di-embed
+ * ke binary (WsBuildfile: bade.embedded.webhost), lalu file di cwd atau
+ * relatif binary / ancestor (fallback build tanpa satria). */
+static char *goHostTemplateCopy(const unsigned char *data, size_t len) {
+  if (!data || len == 0) return NULL;
+  char *t = malloc(len + 1);
+  if (!t) return NULL;
+  memcpy(t, data, len);
+  t[len] = '\0';
+  return t;
+}
+
+static char *goHostTemplateFindUpward(const char *start) {
+  if (!start || !*start) return NULL;
+  char dir[PATH_MAX];
+  if (strlen(start) >= sizeof(dir)) return NULL;
+  snprintf(dir, sizeof(dir), "%s", start);
+  for (int depth = 0; depth < 16; depth++) {
+    char path[PATH_MAX * 2];
+    int n = snprintf(path, sizeof(path), "%s/runtime/web/host.js.template", dir);
+    if (n > 0 && (size_t)n < sizeof(path)) {
+      char *t = goReadAllFile(path);
+      if (t) return t;
+    }
+    if (!strcmp(dir, "/") || !strcmp(dir, ".")) break;
+    char *slash = strrchr(dir, '/');
+    if (!slash) break;
+    if (slash == dir)
+      dir[1] = '\0';
+    else
+      *slash = '\0';
+  }
+  return NULL;
+}
+
 static char *goLoadHostTemplate(void) {
   const char *env = getenv("RUPA_WEB_TEMPLATE");
   if (env && *env) {
     char *t = goReadAllFile(env);
     if (t) return t;
+  }
+  {
+    const unsigned char *data = NULL;
+    size_t size = 0;
+    if (badeEmbeddedAsset("webhost", &data, &size)) {
+      char *t = goHostTemplateCopy(data, size);
+      if (t) return t;
+    }
   }
   static const char *cands[] = {
       "runtime/web/host.js.template",
@@ -1145,6 +1198,11 @@ static char *goLoadHostTemplate(void) {
     char *t = goReadAllFile(cands[i]);
     if (t) return t;
   }
+  char cwd[PATH_MAX];
+  if (getcwd(cwd, sizeof(cwd))) {
+    char *t = goHostTemplateFindUpward(cwd);
+    if (t) return t;
+  }
 #if GO_HAS_READLINK
   char exe[PATH_MAX];
   ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
@@ -1153,9 +1211,7 @@ static char *goLoadHostTemplate(void) {
     char *slash = strrchr(exe, '/');
     if (slash) {
       *slash = '\0';
-      char path[PATH_MAX * 2];
-      snprintf(path, sizeof(path), "%s/../runtime/web/host.js.template", exe);
-      char *t = goReadAllFile(path);
+      char *t = goHostTemplateFindUpward(exe);
       if (t) return t;
     }
   }
@@ -1598,6 +1654,8 @@ typedef struct GoWasmWatch {
 } GoWasmWatch;
 
 static bool goWatchExt(const char *name) {
+  if (!name) return false;
+  if (!strcmp(name, "spec") || !strcmp(name, ".spec")) return true;
   const char *dot = strrchr(name, '.');
   if (!dot) return false;
   return !strcmp(dot, ".rp") || !strcmp(dot, ".rpx") ||
@@ -1693,30 +1751,24 @@ static void goWasmWatchStart(const GoSpec *spec, const char *entry,
 
 static void goHelp(void) {
   printf("Usage: rupa go [target] | rupa go <file.rp> [-d]\n\n");
-  printf("Menjalankan proyek class ber-konfigurasi .spec; target boleh\n");
-  printf("android, web, software, ios (default dari .spec; prioritas web).\n\n");
+  printf("Menjalankan proyek class ber-konfigurasi spec (fallback .spec); target boleh\n");
+  printf("android, web, software, ios (default dari spec; prioritas web).\n\n");
   printf("Struktur proyek:\n");
   printf("  /app/main.rp    entry — dicari otomatis\n");
-  printf("  .spec           konfigurasi proyek\n\n");
-  printf("Isi .spec (android):\n");
+  printf("  spec            konfigurasi proyek (legacy .spec tetap didukung)\n\n");
+  printf("Isi contoh (web):\n");
+  printf("  root: .\n");
   printf("  name: your app name\n");
   printf("  author: -\n");
   printf("  version: \"1.0\"\n");
-  printf("  target: android\n");
-  printf("  arch: unknown\n");
-  printf("  debug: false\n");
-  printf("  release: false\n\n");
-  printf("Isi .spec (web):\n");
   printf("  target: web\n");
+  printf("  arch: unknown\n");
   printf("  debug: true\n");
   printf("  release: false\n");
-  printf("  domain: example.com\n");
-  printf("  settings:\n");
-  printf("    - vps:\n");
-  printf("      - settingan vps\n");
-  printf("    - host: 127.0.0.1\n");
-  printf("    - port: 8000\n");
-  printf("    - protocol: http\n\n");
+  printf("  settings: { host: \"127.0.0.1\", port: 8000, protocol: \"http\" }\n");
+  printf("  hot.reload: true\n");
+  printf("  hot.list: [\"app\", \"serve.rp\"]\n");
+  printf("  alias_paths: { \"@app\": \"{root}/app\" }\n\n");
   printf("Options:\n");
   printf("  -d          show detail error saat proses compile\n");
   printf("  --audit-js  audit 0%% JavaScript aplikasi (gagal bila source punya .js)\n");
@@ -1960,7 +2012,7 @@ int goCompile(const char *paths[], int length) {
       if (port <= 0 || port > 65535) port = 8000;
       printf("serve: http://127.0.0.1:%d (web wasm — %s)\n", port, wasmDest);
       if (spec.hot.reload) {
-        printf("watch: aktif — perubahan .rp/.rpx/.spec memicu rebuild + "
+        printf("watch: aktif — perubahan .rp/.rpx/spec memicu rebuild + "
                "reload\n");
         goWasmWatchStart(&spec, opt.path, wasmDest);
       }
