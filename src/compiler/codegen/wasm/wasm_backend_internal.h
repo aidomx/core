@@ -147,7 +147,9 @@ extern uint32_t gWasmImportBase;
 #define H_DOM_BATCH_END (gWasmImportBase + 62)
 #define H_NET_FETCH (gWasmImportBase + 63)
 #define H_NET_ABORT (gWasmImportBase + 64)
-#define HELPER_COUNT 65
+#define H_TONUM (gWasmImportBase + 65)
+#define H_TOSTR (gWasmImportBase + 66)
+#define HELPER_COUNT 67
 #define USER_BASE (gWasmImportBase + HELPER_COUNT)
 
 /* Tabel handler event di heap: dialokasikan saat domOn pertama. */
@@ -285,6 +287,8 @@ void wbStr(WBuf *b, const char *s);
 void op(WBuf *b, unsigned char code);
 void opBlock(WBuf *b, unsigned char resultType);
 void opLoop(WBuf *b, unsigned char resultType);
+void buildToNum(WBuf *b);
+void buildToStr(WBuf *b);
 void opIf(WBuf *b, unsigned char resultType);
 void opElse(WBuf *b);
 void opEnd(WBuf *b);

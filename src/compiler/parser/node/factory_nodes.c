@@ -244,6 +244,8 @@ int createLoop(Node *root, const char *kind, int condition, int body) {
   n.loop.body = body;
   n.loop.init = -1;
   n.loop.step = -1;
+  n.loop.iterName = NULL;
+  n.loop.iterIndexName = NULL;
   return createAst(root, n);
 }
 
@@ -256,19 +258,26 @@ int createLoopInit(Node *root, const char *kind, int init, int condition,
   n.loop.step = step;
   n.loop.body = body;
   n.loop.iterName = NULL;
+  n.loop.iterIndexName = NULL;
   return createAst(root, n);
 }
 
 /* `for c in chars: ...` — binding per elemen (iterName) + ekspresi
  * iterable (condition, sejajar field yang dipakai loop lain). */
 int createLoopIn(Node *root, const char *iterName, int iterable, int body) {
+  return createLoopInPair(root, NULL, iterName, iterable, false, body);
+}
+
+int createLoopInPair(Node *root, const char *iterIndexName, const char *iterName,
+                     int iterable, bool reverse, int body) {
   AstNode n = {.type = NODE_LOOP};
-  n.loop.kind = gcdup("forin");
+  n.loop.kind = gcdup(reverse ? "forinrev" : "forin");
   n.loop.init = -1;
   n.loop.condition = iterable;
   n.loop.step = -1;
   n.loop.body = body;
   n.loop.iterName = iterName ? gcdup(iterName) : NULL;
+  n.loop.iterIndexName = iterIndexName ? gcdup(iterIndexName) : NULL;
   return createAst(root, n);
 }
 

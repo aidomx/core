@@ -41,12 +41,62 @@ static int loopDirectionError(Request *r, Token *t, int a, const char *kind,
   return GRAMMAR_ERROR;
 }
 
+/* `for 3` / `rev 3` — singkatan loop counter `i`:
+ *   for 3  -> for i = 0; i < 3
+ *   rev 3  -> rev i = 3; i > 0
+ * Node dibangun di sini agar semua backend memakai loop init yang sama. */
+static int buildCountLoop(Request *r, const char *kind, long long count, int body) {
+  int name = createId(r->node, "i");
+  int zero = createNumber(r->node, 0);
+  int bound = createNumber(r->node, count);
+  if (name < 0 || zero < 0 || bound < 0) return GRAMMAR_NO_MATCH;
+
+  DataToken op = {.value = !strcmp(kind, "for") ? "<" : ">",
+                  .type = !strcmp(kind, "for") ? LESS_THAN : GREATER_THAN};
+  int init = createAssignment(r->node, name, -1, !strcmp(kind, "for") ? zero : bound);
+  int cond = createBinary(r->node, &op, name, !strcmp(kind, "for") ? bound : zero);
+  if (init < 0 || cond < 0) return GRAMMAR_NO_MATCH;
+  return createLoopInit(r->node, kind, init, cond, -1, body);
+}
+
 int grammarParseLoop(Request *r, int a, int b, int limit, int *pos) {
   Token *t = r->tokens;
   const char *k = t->data[a].value;
 
   if (strcmp(k, "for") && strcmp(k, "rev") && strcmp(k, "while"))
     return GRAMMAR_NO_MATCH;
+
+  /* for-of berpasangan: `for k, v of chars` / `rev k, v of chars`.
+   * `of` bukan keyword, jadi token-nya IDENTIFIER bernilai "of".
+   * Binding kedua (setelah `,`) datang sebagai LITERAL_ID karena lexer
+   * memperlakukannya sebagai posisi value; terima keduanya. */
+  if ((!strcmp(k, "for") || !strcmp(k, "rev")) && a + 5 < b &&
+      (t->data[a + 1].type == IDENTIFIER ||
+       t->data[a + 1].type == LITERAL_ID) &&
+      t->data[a + 2].type == COMMA &&
+      (t->data[a + 3].type == IDENTIFIER ||
+       t->data[a + 3].type == LITERAL_ID) &&
+      t->data[a + 4].type == IDENTIFIER && t->data[a + 4].value &&
+      !strcmp(t->data[a + 4].value, "of")) {
+    int sep = b;
+    for (int i = a + 5; i < b; i++)
+      if (t->data[i].type == COLON || t->data[i].type == LBRACE) {
+        sep = i;
+        break;
+      }
+    if (sep > a + 5) {
+      int iterable = grammarParseExpr(r, a + 5, sep);
+      if (iterable >= 0 && iterable != GRAMMAR_NO_MATCH) {
+        int bs = (sep < b && t->data[sep].type == COLON) ? sep + 1 : sep;
+        int next = b;
+        int body = grammarParseKeywordBody(r, bs, limit, &next);
+        *pos = next;
+        return createLoopInPair(r->node, t->data[a + 1].value, t->data[a + 3].value,
+                                iterable, !strcmp(k, "rev"), body);
+      }
+    }
+    return GRAMMAR_NO_MATCH;
+  }
 
   /* for-in: `for c in chars: ...` / `for c in chars { ... }`.
    * `in` bukan keyword, jadi token-nya IDENTIFIER bernilai "in".
@@ -73,6 +123,26 @@ int grammarParseLoop(Request *r, int a, int b, int limit, int *pos) {
       }
     }
     return GRAMMAR_NO_MATCH;
+  }
+
+  /* Shorthand jumlah: `for 3 { ... }` / `rev 3 { ... }`. Hanya literal
+   * angka; ekspresi lain tetap lewat bentuk header biasa. */
+  if ((!strcmp(k, "for") || !strcmp(k, "rev")) && a + 1 < b &&
+      t->data[a + 1].type == NUMBER) {
+    int sep = -1;
+    for (int i = a + 2; i < b; i++) {
+      if (grammarIsWhitespace(t, i)) continue;
+      if (t->data[i].type == COLON || t->data[i].type == LBRACE) sep = i;
+      break;
+    }
+    if (sep > 0) {
+      int bs = (t->data[sep].type == COLON) ? sep + 1 : sep;
+      int next = b;
+      int body = grammarParseKeywordBody(r, bs, limit, &next);
+      *pos = next;
+      long long count = t->data[a + 1].value ? strtoll(t->data[a + 1].value, NULL, 10) : 0;
+      return buildCountLoop(r, k, count, body);
+    }
   }
 
   /* Infinite loop: `for _: ...` / `for _ { ... }` dan pasangannya

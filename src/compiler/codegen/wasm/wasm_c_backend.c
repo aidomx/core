@@ -478,6 +478,44 @@ static const char *kRuntimePrelude =
 "  if (base.tag == T_OBJ && idx.tag == T_STR && idx.str)\n"
 "    return rt_member_set(base, idx.str, val);\n"
 "  return base;\n"
+"}\n"
+"static Val rt_len(Val v) {\n"
+"  if (v.tag == T_STR) return v_num((long long)(v.str ? strlen(v.str) : 0));\n"
+"  if (v.tag == T_ARR) { Arr *a = (Arr *)v.ptr; return v_num(a ? a->len : 0); }\n"
+"  if (v.tag == T_OBJ) {\n"
+"    int n = 0; Obj *o = (Obj *)v.ptr;\n"
+"    for (ObjEntry *e = o ? o->head : NULL; e; e = e->next) n++;\n"
+"    return v_num(n);\n"
+"  }\n"
+"  return v_null();\n"
+"}\n"
+"static Val rt_isnull(Val v) { return v_bool(v.tag == T_NULL); }\n"
+"static Val rt_tonumber(Val v) {\n"
+"  switch (v.tag) {\n"
+"  case T_NUM: case T_DEC: return v;\n"
+"  case T_BOOL: return v_num(v.num != 0 ? 1 : 0);\n"
+"  case T_STR: {\n"
+"    const char *s = v.str ? v.str : \"\";\n"
+"    char *end = NULL;\n"
+"    long long iv = strtoll(s, &end, 10);\n"
+"    if (end && end != s && *end == '\\0') return v_num(iv);\n"
+"    double dv = strtod(s, &end);\n"
+"    if (end && end != s && *end == '\\0') return v_dec(dv);\n"
+"    return v_null();\n"
+"  }\n"
+"  default: return v_num(0);\n"
+"  }\n"
+"}\n"
+"static Val rt_tostring(Val v) {\n"
+"  if (v.tag == T_STR) return v;\n"
+"  char buf[64];\n"
+"  switch (v.tag) {\n"
+"  case T_NULL: return v_str(\"null\");\n"
+"  case T_NUM: snprintf(buf, sizeof(buf), \"%lld\", v.num); return v_str(rt_dup(buf));\n"
+"  case T_DEC: snprintf(buf, sizeof(buf), \"%g\", v.dec); return v_str(rt_dup(buf));\n"
+"  case T_BOOL: return v_str(v.num ? \"true\" : \"false\");\n"
+"  default: return v_str(\"[object]\");\n"
+"  }\n"
 "}\n";
 
 /* ==================== Module globals ==================== */
@@ -1730,6 +1768,24 @@ static void emitFunction(CBuf *out, IRModule *ir, IRFunction *fn, int fnIdx,
           }
           cbAppendf(&call, ", %d, %s)",
                     !strcmp(cname, "println") ? 1 : 0, fdExpr);
+          if (i->result) {
+            emitAssign(out, &map, i->result, NULL, false,
+                       call.data ? call.data : "v_null()", err, fname);
+          } else {
+            cbAppendf(out, "  %s;\n", call.data ? call.data : "v_null()");
+          }
+          cbFree(&call);
+        } else if ((!strcmp(cname, "len") || !strcmp(cname, "isNull") ||
+                    !strcmp(cname, "toNumber") || !strcmp(cname, "toString")) &&
+                   argc >= 1) {
+          CBuf call;
+          cbInit(&call);
+          if (!strcmp(cname, "len")) cbAppend(&call, "rt_len(");
+          else if (!strcmp(cname, "isNull")) cbAppend(&call, "rt_isnull(");
+          else if (!strcmp(cname, "toNumber")) cbAppend(&call, "rt_tonumber(");
+          else cbAppend(&call, "rt_tostring(");
+          cbAppendf(&call, "%s)",
+                    argExprs[0].data ? argExprs[0].data : "v_null()");
           if (i->result) {
             emitAssign(out, &map, i->result, NULL, false,
                        call.data ? call.data : "v_null()", err, fname);

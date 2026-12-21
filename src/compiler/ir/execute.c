@@ -37,6 +37,15 @@
 
 /* ==================== Eksekusi modul ==================== */
 
+/* Daftarkan layout struct dari AST sebelum program jalan. Deklarasi
+ * struct tidak lagi punya opcode IR, jadi registry analyzer perlu diisi
+ * di sini agar `sizeof(Struct)` dan validasi anotasi bekerja. */
+static void registerStructLayouts(Node *ast, RuntimeEnv *env, Error *error) {
+  if (!ast || !env) return;
+  for (int i = 0; i < ast->length; i++)
+    if (ast->ast[i].type == NODE_STRUCT_DECL) interpretNode(ast, i, env, error);
+}
+
 void executeIR(IRModule *ir, Node *ast) {
   if (!ir) return;
 
@@ -52,6 +61,7 @@ void executeIR(IRModule *ir, Node *ast) {
   g_event_loop = eventLoopCreate();
 
   Error *error = createError(10);
+  registerStructLayouts(ast, env, error);
   IRMachine m;
   machineInit(&m, ir, env, error, ast);
 
@@ -88,6 +98,7 @@ int executeIRErrorWithEnv(IRModule *ir, Node *ast, Error *error,
   builtinsInit(env);
   runnerBindArgs(env); /* RUPA_ARGC / RUPA_ARGS */
   if (registerEnv) registerEnv(env);
+  registerStructLayouts(ast, env, error);
 
   extern struct EventLoop *g_event_loop;
   g_event_loop = eventLoopCreate();

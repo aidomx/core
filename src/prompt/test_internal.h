@@ -34,6 +34,6 @@ void testCodegen(const char *paths[], int length);
 
 /* test_wasm.c — compile file via backend WASM (Track B/A), jalankan
  * dengan wasmtime, bandingkan stdout + exit code dengan interpreter. */
-void testWasm(const char *paths[], int length);
+int testWasm(const char *paths[], int length);
 
 #endif /* RUPA_PROMPT_TEST_INTERNAL_H */

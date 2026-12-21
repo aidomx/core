@@ -225,12 +225,17 @@ void fmtIf(Formatter *f, Node *node, int id) {
 void fmtLoop(Formatter *f, Node *node, int id) {
   AstNode *n = &node->ast[id];
   if (n->loop.iterName) {
-    /* for-in: `for c in chars { ... }` */
-    fmtStr(f, "for");
+    /* for-in: `for c in chars { ... }`; for-of berpasangan:
+     * `for k, v of chars` / `rev k, v of chars`. */
+    fmtStr(f, n->loop.kind && !strcmp(n->loop.kind, "forinrev") ? "rev" : "for");
     fmtSep(f);
+    if (n->loop.iterIndexName) {
+      fmtStr(f, n->loop.iterIndexName);
+      fmtStr(f, ", ");
+    }
     fmtStr(f, n->loop.iterName);
     fmtSep(f);
-    fmtStr(f, "in");
+    fmtStr(f, n->loop.iterIndexName ? "of" : "in");
     fmtSep(f);
     fmtNode(f, node, n->loop.condition);
   } else {

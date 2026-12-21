@@ -1,4 +1,5 @@
 #include <rupa.h>
+#include <stdarg.h>
 
 #if defined(__unix__) || defined(__APPLE__) || defined(__linux__)
 #include <unistd.h>
@@ -1224,6 +1225,182 @@ static bool goBridgeUnsafe(const char *tpl) {
          strstr(tpl, "Function(") != NULL;
 }
 
+/* ==================== assets web ==================== */
+
+/* Asset publik yang ikut diemisi ke `dist/assets/` (sama dengan whitelist
+ * dev server minus .js/.html agar audit 0% JS tidak lolos diam-diam). */
+static bool goAssetExtAllowed(const char *name) {
+  static const char *allowed[] = {
+      ".css",  ".svg",  ".png",  ".jpg",  ".jpeg", ".gif",  ".webp",
+      ".avif", ".ico",  ".bmp",  ".woff", ".woff2", ".ttf", ".otf",
+      ".eot",  ".txt",  ".xml",  ".webmanifest", ".mp4", ".webm",
+      ".mp3",  ".wav",  ".ogg",  ".pdf"};
+  const char *ext = strrchr(name, '.');
+  if (!ext || !ext[1]) return false;
+  for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+    if (!strcasecmp(ext, allowed[i])) return true;
+  }
+  return false;
+}
+
+static bool goAssetNameSafe(const char *name) {
+  if (!name || !*name || name[0] == '.') return false;
+  for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+    if (*p < 0x20 || *p == '"' || *p == '\\' || *p == 0x7f) return false;
+  }
+  return true;
+}
+
+typedef struct GoAsset {
+  char *rel;
+  size_t bytes;
+  uint64_t hash;
+} GoAsset;
+
+typedef struct GoAssetList {
+  GoAsset *items;
+  size_t count;
+  size_t cap;
+} GoAssetList;
+
+static bool goAssetListAdd(GoAssetList *list, const char *rel, size_t bytes,
+                           uint64_t hash) {
+  if (list->count == list->cap) {
+    size_t next = list->cap ? list->cap * 2 : 16;
+    GoAsset *items = realloc(list->items, next * sizeof(*items));
+    if (!items) return false;
+    list->items = items;
+    list->cap = next;
+  }
+  char *copy = malloc(strlen(rel) + 1);
+  if (!copy) return false;
+  strcpy(copy, rel);
+  list->items[list->count].rel = copy;
+  list->items[list->count].bytes = bytes;
+  list->items[list->count].hash = hash;
+  list->count++;
+  return true;
+}
+
+static void goAssetListFree(GoAssetList *list) {
+  if (!list) return;
+  for (size_t i = 0; i < list->count; i++) free(list->items[i].rel);
+  free(list->items);
+  list->items = NULL;
+  list->count = 0;
+  list->cap = 0;
+}
+
+static const GoAsset *goAssetFind(const GoAssetList *list, const char *rel) {
+  if (!list) return NULL;
+  for (size_t i = 0; i < list->count; i++) {
+    if (!strcmp(list->items[i].rel, rel)) return &list->items[i];
+  }
+  return NULL;
+}
+
+static void goMkdirParent(const char *path) {
+  char buf[PATH_MAX * 2];
+  size_t len = path ? strlen(path) : 0;
+  if (len == 0 || len >= sizeof(buf)) return;
+  memcpy(buf, path, len + 1);
+  char *slash = strrchr(buf, '/');
+  if (!slash) return;
+  *slash = '\0';
+  if (buf[0]) goMkdirP(buf);
+}
+
+static void goRemoveTree(const char *path) {
+  struct stat st;
+  if (stat(path, &st) != 0) return;
+  if (S_ISDIR(st.st_mode)) {
+    DIR *d = opendir(path);
+    if (d) {
+      struct dirent *e;
+      while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char child[PATH_MAX * 2];
+        int n = snprintf(child, sizeof(child), "%s/%s", path, e->d_name);
+        if (n < 0 || (size_t)n >= sizeof(child)) continue;
+        goRemoveTree(child);
+      }
+      closedir(d);
+    }
+#if defined(RUPA_WINDOWS)
+    _rmdir(path);
+#else
+    rmdir(path);
+#endif
+  } else {
+    (void)RUPA_UNLINK(path);
+  }
+}
+
+/* Salin `assets/` proyek ke `destDir` dengan FNV-1a per file. Path relatif
+ * disimpan relatif terhadap dist (mis. "assets/style.css"). */
+static bool goAssetScanDir(const char *srcDir, const char *relBase,
+                           const char *destDir, GoAssetList *list, int depth) {
+  if (depth > 8) return true;
+  DIR *d = opendir(srcDir);
+  if (!d) return false;
+  struct dirent *e;
+  bool ok = true;
+  while (ok && (e = readdir(d)) != NULL) {
+    const char *name = e->d_name;
+    if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+    if (!goAssetNameSafe(name)) continue;
+    char src[PATH_MAX * 2], rel[PATH_MAX * 2];
+    int n1 = snprintf(src, sizeof(src), "%s/%s", srcDir, name);
+    int n2 = snprintf(rel, sizeof(rel), "%s/%s", relBase, name);
+    if (n1 < 0 || (size_t)n1 >= sizeof(src) || n2 < 0 ||
+        (size_t)n2 >= sizeof(rel))
+      continue;
+    struct stat st;
+    if (stat(src, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      ok = goAssetScanDir(src, rel, destDir, list, depth + 1);
+    } else if (S_ISREG(st.st_mode)) {
+      if (!goAssetExtAllowed(name)) continue;
+      size_t bytes = (size_t)st.st_size;
+      char *data = goReadAllFile(src);
+      if (!data && bytes > 0) {
+        ok = false;
+        break;
+      }
+      uint64_t hash = goFnv1a((const unsigned char *)data, bytes);
+      char out[PATH_MAX * 2];
+      int n3 = snprintf(out, sizeof(out), "%s/%s", destDir, rel);
+      if (n3 < 0 || (size_t)n3 >= sizeof(out)) {
+        free(data);
+        continue;
+      }
+      goMkdirParent(out);
+      if (!goWriteFileAtomic(out, data, bytes)) {
+        free(data);
+        ok = false;
+        break;
+      }
+      free(data);
+      if (!goAssetListAdd(list, rel, bytes, hash)) {
+        ok = false;
+        break;
+      }
+    }
+  }
+  closedir(d);
+  return ok;
+}
+
+static bool goBufAddf(char *buf, size_t cap, size_t *off, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf + *off, cap - *off, fmt, ap);
+  va_end(ap);
+  if (n < 0 || (size_t)n >= cap - *off) return false;
+  *off += (size_t)n;
+  return true;
+}
+
 static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
                       bool dev, bool quiet, bool strictAudit) {
   (void)spec;
@@ -1278,21 +1455,52 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
     return 1;
   }
 
-  static const char indexHtml[] =
+  /* Asset pipeline: salin `<root>/assets` (rekursif) ke `dest/assets`. */
+  GoAssetList assets = {0};
+  const char *assetRoot = goProjectRoot();
+  if (!assetRoot || !*assetRoot) assetRoot = ".";
+  char assetsSrc[PATH_MAX * 2], assetsDest[PATH_MAX * 2];
+  snprintf(assetsSrc, sizeof(assetsSrc), "%s/assets", assetRoot);
+  snprintf(assetsDest, sizeof(assetsDest), "%s/assets", dest);
+  goRemoveTree(assetsDest);
+  struct stat ast;
+  if (stat(assetsSrc, &ast) == 0 && S_ISDIR(ast.st_mode)) {
+    goMkdirP(assetsDest);
+    if (!goAssetScanDir(assetsSrc, "assets", dest, &assets, 0)) {
+      fprintf(stderr, "rupa go: gagal menyalin assets dari %s\n", assetsSrc);
+      goAssetListFree(&assets);
+      return 1;
+    }
+  }
+
+  const GoAsset *css = goAssetFind(&assets, "assets/style.css");
+  char cssLine[256] = "";
+  if (css) {
+    snprintf(cssLine, sizeof(cssLine),
+             "  <link rel=\"stylesheet\" href=\"./assets/style.css?v=%016llx\">\n",
+             (unsigned long long)css->hash);
+  }
+  char indexHtml[1536];
+  int ilen = snprintf(
+      indexHtml, sizeof(indexHtml),
       "<!doctype html>\n"
       "<html lang=\"id\">\n"
       "<head>\n"
-      "<meta charset=\"utf-8\">\n"
-      "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
-      "<title>Rupa WASM</title>\n"
+      "  <meta charset=\"utf-8\">\n"
+      "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+      "  <title>Rupa WASM</title>\n"
+      "%s"
       "</head>\n"
       "<body>\n"
       "<main id=\"app\"><pre id=\"out\"></pre></main>\n"
       "<script type=\"module\" src=\"./rupa-host.js\"></script>\n"
       "</body>\n"
-      "</html>\n";
-  if (!goWriteFileAtomic(indexPath, indexHtml, sizeof(indexHtml) - 1)) {
+      "</html>\n",
+      cssLine);
+  if (ilen < 0 || (size_t)ilen >= sizeof(indexHtml) ||
+      !goWriteFileAtomic(indexPath, indexHtml, (size_t)ilen)) {
     fprintf(stderr, "rupa go: gagal menulis %s\n", indexPath);
+    goAssetListFree(&assets);
     return 1;
   }
 
@@ -1310,9 +1518,19 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
   const char *auditRoot = goProjectRoot();
   goAuditScanDir(auditRoot && *auditRoot ? auditRoot : ".", 0, &sourceJs);
 
-  char manifest[512];
-  int mlen = snprintf(
-      manifest, sizeof(manifest),
+  size_t mcap = 1024;
+  for (size_t i = 0; i < assets.count; i++) {
+    mcap += strlen(assets.items[i].rel) + 256;
+  }
+  char *manifest = malloc(mcap);
+  if (!manifest) {
+    fprintf(stderr, "rupa go: gagal menulis %s\n", manifestPath);
+    goAssetListFree(&assets);
+    return 1;
+  }
+  size_t moff = 0;
+  bool mok = goBufAddf(
+      manifest, mcap, &moff,
       "{\n"
       "  \"format\": \"rupa-web-wasm-v1\",\n"
       "  \"wasm\": \"app.wasm\",\n"
@@ -1324,19 +1542,38 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
       "  \"dev\": %s,\n"
       "  \"reload\": %s,\n"
       "  \"source_js\": %d,\n"
-      "  \"generated_js\": 1\n"
-      "}\n",
+      "  \"assets\": [",
       wasmBytes, bridgeBytes, (unsigned long long)buildId,
       dev ? "true" : "false", dev ? "true" : "false", sourceJs);
-  if (mlen < 0 || !goWriteFileAtomic(manifestPath, manifest, (size_t)mlen)) {
+  for (size_t i = 0; mok && i < assets.count; i++) {
+    const GoAsset *it = &assets.items[i];
+    mok = goBufAddf(manifest, mcap, &moff,
+                    "%s\n    {\"path\": \"%s\", \"bytes\": %zu, \"hash\": \"%016llx\"}",
+                    i ? "," : "", it->rel, it->bytes,
+                    (unsigned long long)it->hash);
+  }
+  if (mok) {
+    mok = goBufAddf(manifest, mcap, &moff,
+                    assets.count ? "\n  ],\n" : "],\n");
+  }
+  if (mok) {
+    mok = goBufAddf(manifest, mcap, &moff,
+                    "  \"generated_js\": 1\n"
+                    "}\n");
+  }
+  if (!mok || !goWriteFileAtomic(manifestPath, manifest, moff)) {
     fprintf(stderr, "rupa go: gagal menulis %s\n", manifestPath);
+    free(manifest);
+    goAssetListFree(&assets);
     return 1;
   }
+  free(manifest);
 
   if (!quiet) {
     printf("web: %zu bytes app.wasm (build %016llx)\n", wasmBytes,
            (unsigned long long)buildId);
     printf("web: %zu bytes rupa-host.js (generated bridge)\n", bridgeBytes);
+    printf("web: %zu asset(s) -> %s/assets\n", assets.count, dest);
     printf("web: index.html + manifest.json -> %s\n", dest);
     printf("audit: source js files : %d\n", sourceJs);
     printf("audit: generated bridge: rupa-host.js\n");
@@ -1346,6 +1583,7 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
     else
       printf("audit: status : PASS (0%% JavaScript aplikasi)\n");
   }
+  goAssetListFree(&assets);
   if (strictAudit && sourceJs > 0) return 1;
   return 0;
 }

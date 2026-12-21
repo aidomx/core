@@ -552,8 +552,9 @@ IRValue *buildStatementValue(IRBuilder *b, int id) {
     buildFunctionDecl(b, node, a);
     return NULL;
   case NODE_STRUCT_DECL:
-    /* Struktur sudah dipre-scan (metadata field); deklarasi runtime
-     * tidak menghasilkan aksi — nilainya object literal biasa. */
+    /* Metadata field sudah dipre-scan (termasuk registrasi layout ke
+     * analyzer saat build IR); deklarasi runtime tidak menghasilkan
+     * aksi — nilainya object literal biasa. */
     return NULL;
   case NODE_ENUM_DECL:
     /* Enum konstan (design/enum.txt) diturunkan ke object IR + binding

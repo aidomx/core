@@ -1,9 +1,10 @@
 #include <rupa.h>
 
 /*
- * interpretForInLoop — `for c in chars: ...`
+ * interpretForInLoop — `for c in chars`, `for k, v of chars`, dan
+ * `rev k, v of chars`.
  *
- * Iterable dievaluasi SEKALI (snapshot), lalu binding diisi nilai
+ * Iterable dievaluasi SEKALI (snapshot), lalu binding diisi indeks/nilai
  * elemen per iterasi. Sama seperti range loop:
  *   - binding yang belum ada = milik loop, dilepas setelah loop;
  *   - binding yang sudah ada tetap hidup dengan nilai iterasi terakhir.
@@ -14,14 +15,17 @@
  */
 InterpreterResult interpretForInLoop(Node *node, AstNode *ast, RuntimeEnv *env,
                                      Error *error, RuntimeValue *last) {
-  const char *name = ast->loop.iterName;
+  const char *valueName = ast->loop.iterName;
+  const char *indexName = ast->loop.iterIndexName;
+  bool reverse = ast->loop.kind && !strcmp(ast->loop.kind, "forinrev");
+
   InterpreterResult iter = interpretNode(node, ast->loop.condition, env, error);
   if (iter.flow != FLOW_NORMAL) return iter;
 
   if (iter.value.type != VALUE_ARRAY) {
     if (error)
       addError(error, (ErrorInfo){.code = "TypeError",
-                                  .message = "for in expects an array",
+                                  .message = "for in/of expects an array",
                                   .line = 0,
                                   .row = 0,
                                   .type = ERR_TYPE_MISMATCH});
@@ -29,10 +33,15 @@ InterpreterResult interpretForInLoop(Node *node, AstNode *ast, RuntimeEnv *env,
   }
 
   RuntimeValue array = iter.value;
-  bool preExisting = name && semFind(env, name) != NULL;
+  bool valuePreExisting = valueName && semFind(env, valueName) != NULL;
+  bool indexPreExisting = indexName && semFind(env, indexName) != NULL;
+  int length = array.as.array.length;
 
-  for (int i = 0; i < array.as.array.length; i++) {
-    if (name) semSet(env, name, array.as.array.items[i]);
+  for (int step = 0; step < length; step++) {
+    int i = reverse ? length - 1 - step : step;
+    if (indexName) semSet(env, indexName, valueNumber(i));
+    if (valueName) semSet(env, valueName, array.as.array.items[i]);
+
     InterpreterResult r = interpretNode(node, ast->loop.body, env, error);
     *last = r.value;
 
@@ -40,6 +49,7 @@ InterpreterResult interpretForInLoop(Node *node, AstNode *ast, RuntimeEnv *env,
     if (r.flow == FLOW_BREAK) break;
   }
 
-  if (name && !preExisting) semUnsetLocal(env, name);
+  if (indexName && !indexPreExisting) semUnsetLocal(env, indexName);
+  if (valueName && !valuePreExisting) semUnsetLocal(env, valueName);
   return resultNormal(*last);
 }

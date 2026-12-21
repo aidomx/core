@@ -442,6 +442,84 @@ void emitSetClosureAt(WBuf *b, Cg *cg, FrameMap *fm, uint32_t baseLocal,
   opStoreI64(b, 8);
 }
 
+/* len(x) dan isNull(x) sebagai builtin wasm. len: string/array -> panjang
+ * dari field len sel (offset 4); selain itu null. isNull: true bila null. */
+static void emitBuiltinLen(Cg *cg, WBuf *b, FrameMap *fm, uint32_t baseLocal,
+                           IRInstruction *i, CgErr *err, const char *fnName) {
+  IRValue *arg = i->data.call.args[0];
+  /* string: panjang di field len sel (offset 4). */
+  emitValPtr(cg, b, fm, baseLocal, arg, err, fnName);
+  opLoadI32(b, 0);
+  opI32Const(b, TAG_STR);
+  opI32Eq(b);
+  opIf(b, 0x40);
+  emitDstPtr(cg, b, fm, baseLocal, i->result, err, fnName);
+  opI32Const(b, TAG_NUM);
+  opStoreI32(b, 0);
+  emitDstPtr(cg, b, fm, baseLocal, i->result, err, fnName);
+  opI32Const(b, 0);
+  opStoreI32(b, 4);
+  emitDstPtr(cg, b, fm, baseLocal, i->result, err, fnName);
+  emitValPtr(cg, b, fm, baseLocal, arg, err, fnName);
+  opLoadI32(b, 4);
+  opI64ExtendI32U(b);
+  opStoreI64(b, 8);
+  opElse(b);
+  /* array: panjang ada di header array (payload -> +4), bukan di field len sel. */
+  emitValPtr(cg, b, fm, baseLocal, arg, err, fnName);
+  opLoadI32(b, 0);
+  opI32Const(b, TAG_ARR);
+  opI32Eq(b);
+  opIf(b, 0x40);
+  emitDstPtr(cg, b, fm, baseLocal, i->result, err, fnName);
+  opI32Const(b, TAG_NUM);
+  opStoreI32(b, 0);
+  emitDstPtr(cg, b, fm, baseLocal, i->result, err, fnName);
+  opI32Const(b, 0);
+  opStoreI32(b, 4);
+  emitDstPtr(cg, b, fm, baseLocal, i->result, err, fnName);
+  emitValPtr(cg, b, fm, baseLocal, arg, err, fnName);
+  opLoadI64(b, 8);
+  opI32WrapI64(b);
+  opLoadI32(b, 4);
+  opI64ExtendI32U(b);
+  opStoreI64(b, 8);
+  opElse(b);
+  emitSetNullAt(b, cg, fm, baseLocal, i->result, err, fnName);
+  opEnd(b);
+  opEnd(b);
+}
+
+static void emitBuiltinIsNull(Cg *cg, WBuf *b, FrameMap *fm, uint32_t baseLocal,
+                              IRInstruction *i, CgErr *err, const char *fnName) {
+  IRValue *arg = i->data.call.args[0];
+  emitDstPtr(cg, b, fm, baseLocal, i->result, err, fnName);
+  opI32Const(b, TAG_BOOL);
+  opStoreI32(b, 0);
+  emitDstPtr(cg, b, fm, baseLocal, i->result, err, fnName);
+  opI32Const(b, 0);
+  opStoreI32(b, 4);
+  emitDstPtr(cg, b, fm, baseLocal, i->result, err, fnName);
+  emitValPtr(cg, b, fm, baseLocal, arg, err, fnName);
+  opLoadI32(b, 0);
+  opI32Const(b, TAG_NULL);
+  opI32Eq(b);
+  opI64ExtendI32U(b);
+  opStoreI64(b, 8);
+}
+
+/* Nama builtin fungsi dari bade/src/builtins.c. Panggilan ke nama ini bukan
+ * pemanggilan closure: backend wasm belum mendukungnya dan harus menolak
+ * dengan pesan yang menyebut nama builtin itu. */
+static bool isRupaBuiltinName(const char *n) {
+  static const char *const names[] = {
+    "_events", "_runtimeScript", "ctrl", "input", "isNull", "len", "modhelp",
+    "random", "type"};
+  for (size_t k = 0; k < sizeof(names) / sizeof(names[0]); k++)
+    if (strcmp(n, names[k]) == 0) return true;
+  return false;
+}
+
 /* Pemanggilan closure lewat variabel (langkah 3). Sel callee harus TAG_FN
  * (selain itu trap). Stack call_indirect: dst, args..., indeks tabel (32 bit
  * rendah payload). Tipe = userTypes[argc]; arity tidak cocok = trap runtime. */
@@ -956,7 +1034,29 @@ void emitFunction(Cg *cg, IRFunction *fn, uint32_t fnIdx, bool isEntry,
         } else {
           uint32_t userIdx = 0;
           if (!findFn(cg, cname, &userIdx)) {
-            if (callee->kind == IR_VALUE_FUNCTION) {
+            if (callee->kind != IR_VALUE_FUNCTION && i->data.call.count == 1 && i->result &&
+                strcmp(cname, "len") == 0) {
+              emitBuiltinLen(cg, &b, &fm, baseLocal, i, err, fnName);
+              emitPresenceMark(&b, &fm, baseLocal, i->result);
+              break;
+            }
+            if (callee->kind != IR_VALUE_FUNCTION && i->data.call.count == 1 && i->result &&
+                strcmp(cname, "isNull") == 0) {
+              emitBuiltinIsNull(cg, &b, &fm, baseLocal, i, err, fnName);
+              emitPresenceMark(&b, &fm, baseLocal, i->result);
+              break;
+            }
+            if (callee->kind != IR_VALUE_FUNCTION && i->data.call.count == 1 &&
+                (strcmp(cname, "toNumber") == 0 || strcmp(cname, "toString") == 0)) {
+              uint32_t hid = strcmp(cname, "toNumber") == 0 ? H_TONUM : H_TOSTR;
+              emitValPtr(cg, &b, &fm, baseLocal, i->data.call.args[0], err, fnName);
+              if (i->result) emitDstPtr(cg, &b, &fm, baseLocal, i->result, err, fnName);
+              else opI32Const(&b, SCRATCH_DISCARD);
+              opCall(&b, hid);
+              if (i->result) emitPresenceMark(&b, &fm, baseLocal, i->result);
+              break;
+            }
+            if (callee->kind == IR_VALUE_FUNCTION || isRupaBuiltinName(cname)) {
               cgErrSet(err,
                        "wasm backend: call '%s' di fungsi '%s' belum didukung",
                        cname, fnName);

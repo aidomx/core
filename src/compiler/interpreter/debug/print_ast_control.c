@@ -74,7 +74,10 @@ bool printControlAst(Node *node, int index, int level) {
     return true;
   case NODE_LOOP:
     printIndent(level);
-    if (n->loop.iterName)
+    if (n->loop.iterName && n->loop.iterIndexName)
+      printf("Loop: %s (index %s, binding %s)\n", n->loop.kind, n->loop.iterIndexName,
+             n->loop.iterName);
+    else if (n->loop.iterName)
       printf("Loop: %s (binding %s)\n", n->loop.kind, n->loop.iterName);
     else
       printf("Loop: %s\n", n->loop.kind);

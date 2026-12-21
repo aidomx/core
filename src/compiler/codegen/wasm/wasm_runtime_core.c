@@ -815,3 +815,146 @@ void buildNumRes(WBuf *b) {
 }
 
 /* Utilitas emit untuk H_DECTEXT: tulis char ke buf[pos], pos++. */
+
+/* H_TOSTR: (v, dst)->() — teks lewat H_TEXT lalu dibungkus sebagai TAG_STR.
+ * Buffer teks dialokasikan (H_ALLOC), jadi hasilnya aman disimpan. */
+void buildToStr(WBuf *b) {
+  uint32_t pair = 2;
+  opI32Const(b, 8); opCall(b, H_ALLOC); opLocalSet(b, pair);
+  opLocalGet(b, 0); opLocalGet(b, pair); opCall(b, H_TEXT);
+  opLocalGet(b, 1); opI32Const(b, TAG_STR); opStoreI32(b, 0);
+  opLocalGet(b, 1); opLocalGet(b, pair); opLoadI32(b, 4); opStoreI32(b, 4);
+  opLocalGet(b, 1); opLocalGet(b, pair); opLoadI32(b, 0); opI64ExtendI32U(b); opStoreI64(b, 8);
+}
+
+/* H_TONUM: (v, dst)->() — mengikuti toNumber interpreter untuk subset:
+ * NUM/DEC disalin; BOOL -> 0/1; STR -> [spasi][+-]digit[.0*] (prefix boleh,
+ * bagian desimal non-nol / eksponen / hex tidak didukung -> 0); lainnya -> 0.
+ * i32 locals: 2 tag, 3 p, 4 n, 5 i, 6 neg, 7 c, 8 ok, 9 bad. i64: 10 acc, 11 d. */
+void buildToNum(WBuf *b) {
+  const uint32_t tag = 2, p = 3, n = 4, i = 5, neg = 6, c = 7, ok = 8, bad = 9;
+  const uint32_t acc = 10, d = 11;
+  opLocalGet(b, 0); opLoadI32(b, 0); opLocalSet(b, tag);
+  /* NUM atau DEC: salin sel */
+  opLocalGet(b, tag); opI32Const(b, TAG_NUM); opI32Eq(b);
+  opLocalGet(b, tag); opI32Const(b, TAG_DEC); opI32Eq(b); opI32Or(b);
+  opIf(b, 0x40);
+    opLocalGet(b, 1); opLocalGet(b, tag); opStoreI32(b, 0);
+    opLocalGet(b, 1); opLocalGet(b, 0); opLoadI32(b, 4); opStoreI32(b, 4);
+    opLocalGet(b, 1); opLocalGet(b, 0); opLoadI64(b, 8); opStoreI64(b, 8);
+  opElse(b);
+  /* BOOL: 0/1 */
+  opLocalGet(b, tag); opI32Const(b, TAG_BOOL); opI32Eq(b);
+  opIf(b, 0x40);
+    opLocalGet(b, 1); opI32Const(b, TAG_NUM); opStoreI32(b, 0);
+    opLocalGet(b, 1); opI32Const(b, 0); opStoreI32(b, 4);
+    opLocalGet(b, 1);
+    opLocalGet(b, 0); opLoadI32(b, 8); opI32Eqz(b); opI32Eqz(b);
+    opI64ExtendI32U(b); opStoreI64(b, 8);
+  opElse(b);
+  /* STR: parse */
+  opLocalGet(b, tag); opI32Const(b, TAG_STR); opI32Eq(b);
+  opIf(b, 0x40);
+    opLocalGet(b, 0); opLoadI64(b, 8); opI32WrapI64(b); opLocalSet(b, p);
+    opLocalGet(b, 0); opLoadI32(b, 4); opLocalSet(b, n);
+    opI32Const(b, 0); opLocalSet(b, i);
+    opI32Const(b, 0); opLocalSet(b, neg);
+    opI32Const(b, 0); opLocalSet(b, ok);
+    opI32Const(b, 0); opLocalSet(b, bad);
+    opI64Const(b, 0); opLocalSet(b, acc);
+    /* lewati spasi: 32 atau 9..13 */
+    opBlock(b, 0x40); opLoop(b, 0x40);
+      opLocalGet(b, i); opLocalGet(b, n); opI32GeU(b); opBrIf(b, 1);
+      opLocalGet(b, p); opLocalGet(b, i); opI32Add(b); opLoad8U(b, 0); opLocalSet(b, c);
+      opLocalGet(b, c); opI32Const(b, 32); opI32Eq(b);
+      opLocalGet(b, c); opI32Const(b, 9); opI32GeU(b);
+      opLocalGet(b, c); opI32Const(b, 13); opI32LeU(b); opI32And(b); opI32Or(b);
+      opI32Eqz(b); opBrIf(b, 1);
+      opLocalGet(b, i); opI32Const(b, 1); opI32Add(b); opLocalSet(b, i);
+      opBr(b, 0);
+    opEnd(b); opEnd(b);
+    /* tanda */
+    opLocalGet(b, i); opLocalGet(b, n); opI32LtU(b);
+    opIf(b, 0x40);
+      opLocalGet(b, p); opLocalGet(b, i); opI32Add(b); opLoad8U(b, 0); opLocalSet(b, c);
+      opLocalGet(b, c); opI32Const(b, 45); opI32Eq(b);
+      opIf(b, 0x40);
+        opI32Const(b, 1); opLocalSet(b, neg);
+        opLocalGet(b, i); opI32Const(b, 1); opI32Add(b); opLocalSet(b, i);
+      opElse(b);
+        opLocalGet(b, c); opI32Const(b, 43); opI32Eq(b);
+        opIf(b, 0x40);
+          opLocalGet(b, i); opI32Const(b, 1); opI32Add(b); opLocalSet(b, i);
+        opEnd(b);
+      opEnd(b);
+    opEnd(b);
+    /* digit: bagian bilangan bulat */
+    opBlock(b, 0x40); opLoop(b, 0x40);
+      opLocalGet(b, i); opLocalGet(b, n); opI32GeU(b); opBrIf(b, 1);
+      opLocalGet(b, p); opLocalGet(b, i); opI32Add(b); opLoad8U(b, 0); opLocalSet(b, c);
+      opLocalGet(b, c); opI32Const(b, 48); opI32GeU(b);
+      opLocalGet(b, c); opI32Const(b, 57); opI32LeU(b); opI32And(b);
+      opI32Eqz(b); opBrIf(b, 1);
+      opLocalGet(b, c); opI32Const(b, 48); opI32Sub(b); opI64ExtendI32U(b); opLocalSet(b, d);
+      /* overflow: acc > 922337203685477580 atau (== dan d > 7) */
+      opLocalGet(b, acc); opI64Const(b, 922337203685477580LL); opI64GtS(b);
+      opLocalGet(b, acc); opI64Const(b, 922337203685477580LL); opI64Eq(b);
+      opLocalGet(b, d); opI64Const(b, 7); opI64GtS(b); opI32And(b);
+      opI32Or(b);
+      opIf(b, 0x40); opI32Const(b, 1); opLocalSet(b, bad); opEnd(b);
+      opLocalGet(b, acc); opI64Const(b, 10); opI64Mul(b); opLocalGet(b, d); opI64Add(b); opLocalSet(b, acc);
+      opI32Const(b, 1); opLocalSet(b, ok);
+      opLocalGet(b, i); opI32Const(b, 1); opI32Add(b); opLocalSet(b, i);
+      opBr(b, 0);
+    opEnd(b); opEnd(b);
+    /* bagian desimal: hanya nol yang boleh */
+    opLocalGet(b, i); opLocalGet(b, n); opI32LtU(b);
+    opIf(b, 0x40);
+      opLocalGet(b, p); opLocalGet(b, i); opI32Add(b); opLoad8U(b, 0); opLocalSet(b, c);
+      opLocalGet(b, c); opI32Const(b, 46); opI32Eq(b);
+      opIf(b, 0x40);
+        opLocalGet(b, i); opI32Const(b, 1); opI32Add(b); opLocalSet(b, i);
+        opBlock(b, 0x40); opLoop(b, 0x40);
+          opLocalGet(b, i); opLocalGet(b, n); opI32GeU(b); opBrIf(b, 1);
+          opLocalGet(b, p); opLocalGet(b, i); opI32Add(b); opLoad8U(b, 0); opLocalSet(b, c);
+          opLocalGet(b, c); opI32Const(b, 48); opI32GeU(b);
+          opLocalGet(b, c); opI32Const(b, 57); opI32LeU(b); opI32And(b);
+          opI32Eqz(b); opBrIf(b, 1);
+          opLocalGet(b, c); opI32Const(b, 48); opI32Ne(b);
+          opIf(b, 0x40); opI32Const(b, 1); opLocalSet(b, bad); opEnd(b);
+          opLocalGet(b, i); opI32Const(b, 1); opI32Add(b); opLocalSet(b, i);
+          opBr(b, 0);
+        opEnd(b); opEnd(b);
+      opEnd(b);
+    opEnd(b);
+    /* sisa input setelah bagian bilangan bulat (termasuk desimal/eksponen/hex
+     * yang belum didukung) dianggap tidak valid. Hasil: valid -> number, selain
+     * itu null. Ini mengikuti kontrak rupa.io toNumber. */
+    opLocalGet(b, i); opLocalGet(b, n); opI32Ne(b);
+    opLocalGet(b, bad); opI32Or(b); opLocalSet(b, bad);
+    opLocalGet(b, ok); opLocalGet(b, bad); opI32Eqz(b); opI32And(b);
+    opIf(b, 0x40);
+      opLocalGet(b, 1); opI32Const(b, TAG_NUM); opStoreI32(b, 0);
+      opLocalGet(b, 1); opI32Const(b, 0); opStoreI32(b, 4);
+      opLocalGet(b, 1);
+      opLocalGet(b, neg);
+      opIf(b, 0x7e);
+        opI64Const(b, 0); opLocalGet(b, acc); opI64Sub(b);
+      opElse(b);
+        opLocalGet(b, acc);
+      opEnd(b);
+      opStoreI64(b, 8);
+    opElse(b);
+      opLocalGet(b, 1); opI32Const(b, TAG_NULL); opStoreI32(b, 0);
+      opLocalGet(b, 1); opI32Const(b, 0); opStoreI32(b, 4);
+      opLocalGet(b, 1); opI64Const(b, 0); opStoreI64(b, 8);
+    opEnd(b);
+  opElse(b);
+  /* lainnya (null, dst, dll.): 0 */
+  opLocalGet(b, 1); opI32Const(b, TAG_NUM); opStoreI32(b, 0);
+  opLocalGet(b, 1); opI32Const(b, 0); opStoreI32(b, 4);
+  opLocalGet(b, 1); opI64Const(b, 0); opStoreI64(b, 8);
+  opEnd(b);
+  opEnd(b);
+  opEnd(b);
+}

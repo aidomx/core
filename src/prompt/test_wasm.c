@@ -4,7 +4,7 @@
 /* ================================================================
  * test_wasm.c — differential test backend WASM (`rupa test wasm`)
  *
- * Setiap file di tests/wasm/*.rp (top-level) di-compile lewat
+ * Setiap file top-level di tests/wasm/ di-compile lewat
  * `--target wasm32` (Track B) dan, bila clang ada, `--target wasm32-c`
  * (Track A). Module .wasm dijalankan dengan wasmtime; stdout dan exit
  * code dibandingkan dengan jalur interpreter (`run()`).
@@ -14,9 +14,13 @@
  * ================================================================ */
 
 static int wasmCaptureTo(const char *cmd, const char *outPath) {
-  char full[2048];
-  snprintf(full, sizeof(full), "%s > %s", cmd, outPath);
+  if (!cmd || !outPath) return 1;
+  size_t need = strlen(cmd) + 3 + strlen(outPath) + 1;
+  char *full = malloc(need);
+  if (!full) return 1;
+  snprintf(full, need, "%s > %s", cmd, outPath);
   int status = system(full);
+  free(full);
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
@@ -66,17 +70,18 @@ static bool wasmClangAvailable(void) {
   return system("clang --version > /dev/null 2>&1") == 0;
 }
 
-void testWasm(const char *paths[], int length) {
+int testWasm(const char *paths[], int length) {
   if (!paths || length <= 0) {
     printf("No test files.\n");
-    return;
+    return 0;
   }
 
   bool haveWasmtime = system("wasmtime --version > /dev/null 2>&1") == 0;
   bool haveClang = wasmClangAvailable();
   if (!haveWasmtime) {
     fprintf(stderr,
-            "wasm test: wasmtime tidak ditemukan di PATH; differential dilewati\n");
+            "wasm test: wasmtime tidak ditemukan di PATH; differential gagal\n");
+    return 1;
   }
 
   int passed = 0, failed = 0;
@@ -198,4 +203,5 @@ void testWasm(const char *paths[], int length) {
   printf("Passed : %d\n", passed);
   printf("Failed : %d\n", failed);
   printf("Status : %s\n", failed == 0 ? "Success" : "Failed");
+  return failed == 0 ? 0 : 1;
 }

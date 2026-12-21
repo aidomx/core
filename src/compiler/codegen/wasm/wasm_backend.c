@@ -520,6 +520,14 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
     if (gWasmImportBase > IMP_WASI_COUNT) buildNetAbort(&b); else opUnreachable(&b);
     addCodeBody(&code, &b, 0, 0); wbFree(&b);
   }
+  {
+    WBuf b; wbInit(&b); buildToNum(&b);
+    addCodeBody(&code, &b, 8, 2); wbFree(&b);
+  }
+  {
+    WBuf b; wbInit(&b); buildToStr(&b);
+    addCodeBody(&code, &b, 1, 0); wbFree(&b);
+  }
 
   /* Tabel tipe user dihitung di sini (sebelum code) agar call_indirect closure
    * bisa memakai indeks tipe yang sama dengan section type. */
@@ -893,6 +901,8 @@ static bool emitWholeModule(Cg *cg, CgErr *err, const char *sourcePath) {
     wbU32(&s, TY_ONE_I32_VOID);  /* dom_batch_end: (dst) */
     wbU32(&s, TY_THREE_I32_VOID);/* net_fetch: (dst, url, handler) */
     wbU32(&s, TY_ONE_I32_VOID);  /* net_abort: (reqId) */
+    wbU32(&s, TY_TWO_I32_VOID);  /* tonum: (v, dst) */
+    wbU32(&s, TY_TWO_I32_VOID);  /* tostr: (v, dst) */
     fidx = 0;
     for (IRFunction *f = ir->first_function; f; f = f->next, fidx++)
       wbU32(&s, userTypes[(uint32_t)f->param_count]);

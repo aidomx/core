@@ -247,6 +247,14 @@ int parseBinary(Request *req, int start, int end) {
           return arr;
         return parseBinary(req, start + 1, k);
       }
+      /* Array literal diikuti postfix: `[1, 2, 3].sort("desc")`,
+       * `[1, 2, 3].length`, `[1, 2, 3][0]`. Literal harus diparse
+       * dengan batas penutup `]`-nya sendiri sebelum chaining. */
+      if (k > start && k + 1 < end) {
+        int arr = grammarParseArrayLiteral(req, start, k + 1);
+        if (arr != GRAMMAR_NO_MATCH)
+          return chainPostfix(req, arr, k + 1, end);
+      }
     }
 
     int postfix = grammarParsePostfixExpr(req, start, end);

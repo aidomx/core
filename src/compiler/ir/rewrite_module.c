@@ -156,7 +156,7 @@ static bool moduleResolvePath(const char *source, const char *fromPath, char *ou
   joined[jlen] = '\0';
   if (moduleTryCandidate(dir, joined, true, out, cap)) return true;
 
-  char idx[PATH_MAX * 2];
+  char idx[PATH_MAX * 2 + 16];
   snprintf(idx, sizeof(idx), "%s/index.rp", joined);
   if (moduleTryCandidate(dir, idx, false, out, cap)) return true;
 
@@ -263,12 +263,6 @@ static void exportListAdd(ExportNameList *l, const char *name) {
   if (!name || exportListHas(l, name)) return;
   l->names = gcrealloc(l->names, sizeof(char *) * (size_t)(l->count + 1));
   l->names[l->count++] = gcstrdup(name);
-}
-
-static bool modEntryIsUnsupported(const AstModEntry *e) {
-  if (!e) return true;
-  if (e->type != MOD_ID || e->childrens || e->key || e->value) return true;
-  return false;
 }
 
 /* Tentukan daftar nama export yang didukung dari AST modul. Return false

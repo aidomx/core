@@ -52,14 +52,16 @@ void buildIf(IRBuilder *b, Node *node, const AstNode *a) {
 
 /* ==================== Loop ==================== */
 
-/* for-in: `for c in chars: ...` — array dievaluasi SEKALI (snapshot),
- * panjang dibaca sekali, lalu per iterasi elemen di-index dan di-store
- * ke binding. Break/continue memakai target yang sama dengan loop
- * range (continue -> step index++). Binding implisit dilepas setelah
- * loop lewat IR_PROBE_ABSENT/IR_UNBIND, sejajar loop range. */
+/* for-in/for-of: `for c in chars`, `for k, v of chars`, dan
+ * `rev k, v of chars`. Array dievaluasi SEKALI (snapshot), panjang
+ * dibaca sekali, lalu per iterasi indeks/nilai di-store ke binding.
+ * Break/continue memakai target yang sama dengan loop range
+ * (continue -> step index). Binding implisit dilepas setelah loop lewat
+ * IR_PROBE_ABSENT/IR_UNBIND, sejajar loop range. */
 static void buildForIn(IRBuilder *b, Node *node, const AstNode *a) {
   (void)node;
-  if (!a->loop.iterName) return;
+  if (!a->loop.iterName && !a->loop.iterIndexName) return;
+  bool reverse = a->loop.kind && !strcmp(a->loop.kind, "forinrev");
 
   IRValue *iterable = buildNode(b, a->loop.condition);
   if (!iterable) return;
@@ -72,15 +74,31 @@ static void buildForIn(IRBuilder *b, Node *node, const AstNode *a) {
   IRValue *len = irTemp(numberType());
   irEmit(b->block, irMemberGet(len, array, "length"));
 
-  const char *name = a->loop.iterName;
-  IRValue *slot = scopeFind(b, name);
-  if (!slot) slot = newLocal(b, name);
+  const char *valueName = a->loop.iterName;
+  const char *indexName = a->loop.iterIndexName;
+  IRValue *valueSlot = NULL, *indexSlot = NULL;
+  IRValue *valueAbsent = NULL, *indexAbsent = NULL;
 
-  IRValue *absentProbe = irTemp(boolType());
-  irEmit(b->block, irProbeAbsent(absentProbe, irGlobal(nullType(), name)));
+  if (valueName) {
+    valueSlot = scopeFind(b, valueName);
+    if (!valueSlot) valueSlot = newLocal(b, valueName);
+    valueAbsent = irTemp(boolType());
+    irEmit(b->block, irProbeAbsent(valueAbsent, irGlobal(nullType(), valueName)));
+  }
+  if (indexName) {
+    indexSlot = scopeFind(b, indexName);
+    if (!indexSlot) indexSlot = newLocal(b, indexName);
+    indexAbsent = irTemp(boolType());
+    irEmit(b->block, irProbeAbsent(indexAbsent, irGlobal(nullType(), indexName)));
+  }
 
   IRValue *idx = irTemp(numberType());
-  irEmit(b->block, irStore(idx, irNumber(0, numberType())));
+  IRValue *start = irNumber(0, numberType());
+  if (reverse) {
+    start = irTemp(numberType());
+    irEmit(b->block, irBinary(IR_SUB, start, len, irNumber(1, numberType())));
+  }
+  irEmit(b->block, irStore(idx, start));
 
   IRBlock *condBlock = newBlock(b, "loop.forin.cond");
   IRBlock *bodyBlock = newBlock(b, "loop.forin.body");
@@ -96,29 +114,36 @@ static void buildForIn(IRBuilder *b, Node *node, const AstNode *a) {
   irEmit(b->block, irJump(condBlock));
   b->block = condBlock;
   IRValue *cmp = irTemp(boolType());
-  irEmit(b->block, irBinary(IR_LT, cmp, idx, len));
+  if (reverse)
+    irEmit(b->block, irBinary(IR_GE, cmp, idx, irNumber(0, numberType())));
+  else
+    irEmit(b->block, irBinary(IR_LT, cmp, idx, len));
   irEmit(b->block, irBranch(cmp, bodyBlock, endBlock));
 
   b->block = bodyBlock;
+  if (indexSlot) irEmit(b->block, irStore(indexSlot, idx));
   IRValue *elem = irTemp(nullType());
   irEmit(b->block, irIndexGet(elem, array, idx));
-  irEmit(b->block, irStore(slot, elem));
+  if (valueSlot) irEmit(b->block, irStore(valueSlot, elem));
   buildBlock(b, a->loop.body);
   irEmit(b->block, irJump(stepBlock));
 
   b->block = stepBlock;
   IRValue *next = irTemp(numberType());
-  irEmit(b->block, irBinary(IR_ADD, next, idx, irNumber(1, numberType())));
+  irEmit(b->block,
+         irBinary(reverse ? IR_SUB : IR_ADD, next, idx, irNumber(1, numberType())));
   irEmit(b->block, irStore(idx, next));
   irEmit(b->block, irJump(condBlock));
 
   b->block = endBlock;
-  irEmit(b->block, irUnbind(slot, absentProbe));
+  if (indexAbsent) irEmit(b->block, irUnbind(indexSlot, indexAbsent));
+  if (valueAbsent) irEmit(b->block, irUnbind(valueSlot, valueAbsent));
   g_loop = ctx.parent;
 }
 
 void buildLoop(IRBuilder *b, Node *node, const AstNode *a) {
-  if (a->loop.kind && !strcmp(a->loop.kind, "forin")) {
+  if (a->loop.kind &&
+      (!strcmp(a->loop.kind, "forin") || !strcmp(a->loop.kind, "forinrev"))) {
     buildForIn(b, node, a);
     return;
   }

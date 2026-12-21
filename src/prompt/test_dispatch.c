@@ -72,7 +72,7 @@ static int testCollectPaths(const char *dir, const char *keyword, FmtPathList *l
   if (fmtCollectRp(root, list) != 0) return 1;
   qsort(list->items, (size_t)list->count, sizeof(*list->items), fmtPathCmp);
 
-  /* Kategori wasm hanya menjalankan file top-level tests/wasm/*.rp;
+  /* Kategori wasm hanya menjalankan file top-level di tests/wasm/;
    * subfolder (host/, modules/) adalah fixture/helper, bukan test. */
   if (strcmp(dir, "wasm") == 0) {
     int oldCount = list->count;
@@ -194,10 +194,8 @@ static int testRunGroup(const char *kind, char **paths, int count) {
     testCodegen((const char **)paths, count);
     return 0;
   }
-  if (strcmp(kind, "wasm") == 0) {
-    testWasm((const char **)paths, count);
-    return 0;
-  }
+  if (strcmp(kind, "wasm") == 0)
+    return testWasm((const char **)paths, count);
   return 1;
 }
 

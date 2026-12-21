@@ -14,8 +14,10 @@ InterpreterResult interpretLoop(Node *node, AstNode *ast, RuntimeEnv *env,
 
   RuntimeValue last = valueNull();
 
-  /* for-in: `for c in chars: ...` — iterasi elemen array. */
-  if (ast->loop.kind && !strcmp(ast->loop.kind, "forin"))
+  /* for-in/for-of: `for c in chars` / `for k, v of chars` /
+   * `rev k, v of chars` — iterasi elemen array. */
+  if (ast->loop.kind &&
+      (!strcmp(ast->loop.kind, "forin") || !strcmp(ast->loop.kind, "forinrev")))
     return interpretForInLoop(node, ast, env, error, &last);
 
   /* old_loop/mixed (design/next_loop.txt): `for i=0; i < 10: ...` /
