@@ -310,7 +310,7 @@ int loaderParse(int length, const char *argv[], Loader *ld) {
  * meninggalkan arena GC atau indeks stdlib setengah jadi. */
 void loaderApply(void) {
   gcinit(100);
-  stdlibLoaderInit(); /* Scan ~/.rupa/stdlib/ and ./stdlib/ */
+  stdlibLoaderInit(); /* Scan modul di ~/.rupa */
 }
 
 /* ---------------------------- Fase 3: Dispatch ---------------------------- */

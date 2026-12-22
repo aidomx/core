@@ -109,11 +109,70 @@ static bool helpPrintSection(const char *name) {
   return true;
 }
 
+static int helpModuleNameCmp(const void *a, const void *b) {
+  const char *na = *(const char *const *)a;
+  const char *nb = *(const char *const *)b;
+  return strcmp(na ? na : "", nb ? nb : "");
+}
+
+/* Daftar modul yang tersedia (native + package), sama dengan modhelp(). */
+static void helpPrintModuleList(void) {
+  int builtinCount = stdlibBuiltinModuleCount();
+  int packageCount = stdlibModuleCount();
+  int cap = builtinCount + packageCount;
+  if (cap <= 0) {
+    printf("  (none)\n");
+    return;
+  }
+
+  const char **names = malloc(sizeof(*names) * (size_t)cap);
+  if (!names) {
+    printf("  (out of memory)\n");
+    return;
+  }
+
+  int n = 0;
+  for (int i = 0; i < builtinCount; i++) {
+    const char *name = stdlibBuiltinModuleName(i);
+    if (name) names[n++] = name;
+  }
+  for (int i = 0; i < packageCount; i++) {
+    const char *name = stdlibModuleName(i);
+    if (name) names[n++] = name;
+  }
+  qsort(names, (size_t)n, sizeof(*names), helpModuleNameCmp);
+
+  int col = 0;
+  int written = 0;
+  for (int i = 0; i < n; i++) {
+    if (i > 0 && strcmp(names[i], names[i - 1]) == 0) continue;
+    int len = (int)strlen(names[i]);
+    if (col == 0) {
+      printf("  ");
+      col = 2;
+    } else if (col + 2 + len > 78) {
+      printf(",\n  ");
+      col = 2;
+    } else {
+      printf(", ");
+      col += 2;
+    }
+    printf("%s", names[i]);
+    col += len;
+    written++;
+  }
+  if (!written) printf("  (none)");
+  printf("\n");
+  free(names);
+}
+
 bool helpShowSection(const char *name) {
   if (!name) return false;
   /* Alias topic lama -> nama section. */
   if (strcmp(name, "fmt") == 0) name = "formatter";
-  return helpPrintSection(name);
+  bool ok = helpPrintSection(name);
+  if (ok && strcmp(name, "module") == 0) helpPrintModuleList();
+  return ok;
 }
 
 void welcomeMessage() {
@@ -128,7 +187,7 @@ void showCliHelp() {
 }
 
 void showModuleHelp() {
-  helpPrintSection("module");
+  if (helpPrintSection("module")) helpPrintModuleList();
 }
 
 void showFmtHelp() {

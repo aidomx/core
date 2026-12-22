@@ -152,7 +152,7 @@ pengarahan ke bentuk kanonik:
   (GRAMMAR_NO_MATCH → fallback no-op), runtime tanpa pesan migrasi.
   `resolveImplicitExportEntry` dan jalur `!mod->source` di
   `computeExportBindings` ikut dibuang (dead code).
-- stdlib & tests termigrasi; arsip embedded (`modules/rupa_modules.tar.gz`)
+- stdlib & tests termigrasi; arsip embedded (`~/.rupa/rupa_modules.tar`)
   wajib di-rebuild (`make bin/rupa`) setelah mengubah stdlib — runtime
   memakai arsip, bukan fixture stdlib/.
 

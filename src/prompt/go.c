@@ -1,5 +1,6 @@
 #include <rupa.h>
 #include <stdarg.h>
+#include <fcntl.h>
 
 #if defined(__unix__) || defined(__APPLE__) || defined(__linux__)
 #include <unistd.h>
@@ -1047,6 +1048,37 @@ static int goRunFile(const char *path, const GoOptions *opt) {
 
 /* ==================== dev server (default) ==================== */
 
+/* Eksekusi prototipe entry tanpa serve.rp dibisukan stderr-nya: entry
+ * app-style (`main()` / `class main`) butuh `req`/`res` yang hanya ada per
+ * request, jadi kegagalan di sini bukan error mode dev. Server default
+ * tetap melaporkan error nyata saat melayani request. */
+static void goDevProbeRun(const char *path, const GoOptions *opt) {
+  fflush(stderr);
+#if defined(RUPA_WINDOWS)
+  int saved = _dup(_fileno(stderr));
+  int devnull = _open("NUL", _O_WRONLY);
+  if (devnull >= 0 && saved >= 0) _dup2(devnull, _fileno(stderr));
+  if (devnull >= 0) _close(devnull);
+  (void)goRunFile(path, opt);
+  fflush(stderr);
+  if (saved >= 0) {
+    _dup2(saved, _fileno(stderr));
+    _close(saved);
+  }
+#else
+  int saved = dup(fileno(stderr));
+  int devnull = open("/dev/null", O_WRONLY);
+  if (devnull >= 0 && saved >= 0) dup2(devnull, fileno(stderr));
+  if (devnull >= 0) close(devnull);
+  (void)goRunFile(path, opt);
+  fflush(stderr);
+  if (saved >= 0) {
+    dup2(saved, fileno(stderr));
+    close(saved);
+  }
+#endif
+}
+
 /* Server default mode dev — berpacu dari .spec.settings (design:
  * "sistem akan menjalankan server default yang berpacu dari
  * .spec.settings"). Tanpa serve.rp, server ini menyajikan halaman
@@ -1281,6 +1313,196 @@ static bool goBridgeUnsafe(const char *tpl) {
          strstr(tpl, "Function(") != NULL;
 }
 
+/* ==================== audit capability import WASM ==================== */
+
+typedef struct GoWasmImport {
+  char *module;
+  char *name;
+} GoWasmImport;
+
+typedef struct GoWasmImportList {
+  GoWasmImport *items;
+  size_t count;
+  size_t cap;
+} GoWasmImportList;
+
+static bool goWasmReadU32(const unsigned char *buf, size_t end, size_t *pos,
+                          uint32_t *out) {
+  if (!buf || !pos || !out) return false;
+  uint32_t v = 0;
+  unsigned shift = 0;
+  for (int i = 0; i < 5; i++) {
+    if (*pos >= end) return false;
+    unsigned char b = buf[(*pos)++];
+    v |= (uint32_t)(b & 0x7f) << shift;
+    if (!(b & 0x80)) {
+      *out = v;
+      return true;
+    }
+    shift += 7;
+  }
+  return false;
+}
+
+static bool goWasmReadName(const unsigned char *buf, size_t end, size_t *pos,
+                           char **out) {
+  uint32_t len = 0;
+  if (!out || !goWasmReadU32(buf, end, pos, &len)) return false;
+  if ((size_t)len > end - *pos) return false;
+  char *s = (char *)malloc((size_t)len + 1);
+  if (!s) return false;
+  if (len) memcpy(s, buf + *pos, len);
+  s[len] = '\0';
+  *pos += len;
+  *out = s;
+  return true;
+}
+
+static bool goWasmImportAdd(GoWasmImportList *list, const char *module,
+                            const char *name) {
+  if (!list || !module || !name) return false;
+  if (list->count == list->cap) {
+    size_t next = list->cap ? list->cap * 2 : 16;
+    GoWasmImport *items = realloc(list->items, next * sizeof(*items));
+    if (!items) return false;
+    list->items = items;
+    list->cap = next;
+  }
+  char *m = malloc(strlen(module) + 1);
+  char *n = malloc(strlen(name) + 1);
+  if (!m || !n) {
+    free(m);
+    free(n);
+    return false;
+  }
+  strcpy(m, module);
+  strcpy(n, name);
+  list->items[list->count].module = m;
+  list->items[list->count].name = n;
+  list->count++;
+  return true;
+}
+
+static void goWasmImportsFree(GoWasmImportList *list) {
+  if (!list) return;
+  for (size_t i = 0; i < list->count; i++) {
+    free(list->items[i].module);
+    free(list->items[i].name);
+  }
+  free(list->items);
+  list->items = NULL;
+  list->count = 0;
+  list->cap = 0;
+}
+
+/* Baca section import (id 2) dari binary WASM hasil compiler. Hanya nama
+ * module + field yang diambil; isi type/limits dilewati dengan validasi
+ * batas section agar file rusak tidak lolos audit. */
+static bool goWasmCollectImports(const unsigned char *buf, size_t len,
+                                 GoWasmImportList *out) {
+  static const unsigned char magic[8] = {0x00, 0x61, 0x73, 0x6d, 0x01,
+                                         0x00, 0x00, 0x00};
+  if (!buf || !out || len < 8 || memcmp(buf, magic, 8) != 0) return false;
+  size_t pos = 8;
+  while (pos < len) {
+    if (pos >= len) return false;
+    unsigned char id = buf[pos++];
+    uint32_t size = 0;
+    if (!goWasmReadU32(buf, len, &pos, &size)) return false;
+    if ((size_t)size > len - pos) return false;
+    size_t end = pos + size;
+    if (id == 2) {
+      uint32_t count = 0;
+      if (!goWasmReadU32(buf, end, &pos, &count)) return false;
+      if (count > 256) return false;
+      for (uint32_t i = 0; i < count; i++) {
+        char *module = NULL;
+        char *name = NULL;
+        if (!goWasmReadName(buf, end, &pos, &module)) return false;
+        if (!goWasmReadName(buf, end, &pos, &name)) {
+          free(module);
+          return false;
+        }
+        if (pos >= end) {
+          free(module);
+          free(name);
+          return false;
+        }
+        unsigned char kind = buf[pos++];
+        bool ok = false;
+        if (kind == 0) {
+          uint32_t typeIdx = 0;
+          ok = goWasmReadU32(buf, end, &pos, &typeIdx);
+        } else if (kind == 1) {
+          if (pos < end) {
+            pos++; /* reftype */
+            uint32_t flags = 0, min = 0;
+            if (goWasmReadU32(buf, end, &pos, &flags) &&
+                goWasmReadU32(buf, end, &pos, &min)) {
+              ok = true;
+              if (flags & 1) {
+                uint32_t max = 0;
+                ok = goWasmReadU32(buf, end, &pos, &max);
+              }
+            }
+          }
+        } else if (kind == 2) {
+          uint32_t flags = 0, min = 0;
+          if (goWasmReadU32(buf, end, &pos, &flags) &&
+              goWasmReadU32(buf, end, &pos, &min)) {
+            ok = true;
+            if (flags & 1) {
+              uint32_t max = 0;
+              ok = goWasmReadU32(buf, end, &pos, &max);
+            }
+          }
+        } else if (kind == 3) {
+          if (end - pos >= 2) {
+            pos += 2; /* valtype + mutability */
+            ok = true;
+          }
+        }
+        if (!ok || !goWasmImportAdd(out, module, name)) {
+          free(module);
+          free(name);
+          return false;
+        }
+        free(module);
+        free(name);
+      }
+      if (pos != end) return false;
+    }
+    pos = end;
+  }
+  return true;
+}
+
+/* Capability yang boleh diimpor modul web: WASI stdout/exit dan helper
+ * host ABI (Lampiran host.h). Import lain menggagalkan build. */
+static bool goWasmCapabilityAllowed(const char *module, const char *name) {
+  if (!module || !name) return false;
+  if (!strcmp(module, "wasi_snapshot_preview1")) {
+    return !strcmp(name, "fd_write") || !strcmp(name, "proc_exit");
+  }
+  if (strcmp(module, "rupa_host")) return false;
+  static const char *const allowed[] = {
+      "dom_query",      "dom_create",       "dom_create_text",
+      "dom_set_text",   "dom_set_attr",     "dom_remove_attr",
+      "dom_append",     "dom_add_event",    "dom_set_prop",
+      "dom_insert_before", "dom_remove",    "dom_move",
+      "dom_remove_event", "dom_focus",      "dom_scroll_into_view",
+      "dom_batch_begin", "dom_batch_end",  "log_write",
+      "storage_get",    "storage_set",      "nav_push",
+      "nav_replace",    "nav_current",      "env_now_ms",
+      "env_random",     "timer_set",        "timer_clear",
+      "queue_microtask", "net_fetch",       "net_abort",
+      "dom_get_value"};
+  for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+    if (!strcmp(name, allowed[i])) return true;
+  }
+  return false;
+}
+
 /* ==================== assets web ==================== */
 
 /* Asset publik yang ikut diemisi ke `dist/assets/` (sama dengan whitelist
@@ -1496,9 +1718,47 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
     free(tpl);
     return 1;
   }
+
+  struct stat wst;
+  size_t wasmBytes = 0;
+  unsigned char *wasmData = NULL;
+  if (stat(wasmTmp, &wst) != 0 || wst.st_size <= 0 ||
+      (wasmData = (unsigned char *)goReadAllFile(wasmTmp)) == NULL) {
+    fprintf(stderr, "rupa go: gagal membaca hasil compile wasm\n");
+    remove(wasmTmp);
+    free(tpl);
+    return 1;
+  }
+  wasmBytes = (size_t)wst.st_size;
+  GoWasmImportList imports = {0};
+  if (!goWasmCollectImports(wasmData, wasmBytes, &imports)) {
+    fprintf(stderr, "rupa go: format wasm hasil compile tidak valid\n");
+    free(wasmData);
+    remove(wasmTmp);
+    free(tpl);
+    return 1;
+  }
+  bool importsOk = true;
+  for (size_t i = 0; i < imports.count; i++) {
+    if (!goWasmCapabilityAllowed(imports.items[i].module,
+                                 imports.items[i].name)) {
+      fprintf(stderr, "rupa go: import wasm tidak diizinkan: %s.%s\n",
+              imports.items[i].module, imports.items[i].name);
+      importsOk = false;
+    }
+  }
+  uint64_t buildId = goFnv1a(wasmData, wasmBytes);
+  free(wasmData);
+  if (!importsOk) {
+    remove(wasmTmp);
+    goWasmImportsFree(&imports);
+    free(tpl);
+    return 1;
+  }
   if (rename(wasmTmp, wasmPath) != 0) {
     fprintf(stderr, "rupa go: gagal menulis %s\n", wasmPath);
     remove(wasmTmp);
+    goWasmImportsFree(&imports);
     free(tpl);
     return 1;
   }
@@ -1525,6 +1785,7 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
     if (!goAssetScanDir(assetsSrc, "assets", dest, &assets, 0)) {
       fprintf(stderr, "rupa go: gagal menyalin assets dari %s\n", assetsSrc);
       goAssetListFree(&assets);
+      goWasmImportsFree(&imports);
       return 1;
     }
   }
@@ -1536,7 +1797,7 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
              "  <link rel=\"stylesheet\" href=\"./assets/style.css?v=%016llx\">\n",
              (unsigned long long)css->hash);
   }
-  char indexHtml[1536];
+  char indexHtml[2048];
   int ilen = snprintf(
       indexHtml, sizeof(indexHtml),
       "<!doctype html>\n"
@@ -1544,6 +1805,7 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
       "<head>\n"
       "  <meta charset=\"utf-8\">\n"
       "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+      "  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'\">\n"
       "  <title>Rupa WASM</title>\n"
       "%s"
       "</head>\n"
@@ -1557,24 +1819,15 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
       !goWriteFileAtomic(indexPath, indexHtml, (size_t)ilen)) {
     fprintf(stderr, "rupa go: gagal menulis %s\n", indexPath);
     goAssetListFree(&assets);
+    goWasmImportsFree(&imports);
     return 1;
   }
-
-  struct stat wst;
-  size_t wasmBytes = 0;
-  unsigned char *wasmData = NULL;
-  if (stat(wasmPath, &wst) == 0 && wst.st_size > 0) {
-    wasmBytes = (size_t)wst.st_size;
-    wasmData = (unsigned char *)goReadAllFile(wasmPath);
-  }
-  uint64_t buildId = wasmData ? goFnv1a(wasmData, wasmBytes) : 0;
-  free(wasmData);
 
   int sourceJs = 0;
   const char *auditRoot = goProjectRoot();
   goAuditScanDir(auditRoot && *auditRoot ? auditRoot : ".", 0, &sourceJs);
 
-  size_t mcap = 1024;
+  size_t mcap = 2048 + imports.count * 96;
   for (size_t i = 0; i < assets.count; i++) {
     mcap += strlen(assets.items[i].rel) + 256;
   }
@@ -1582,6 +1835,7 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
   if (!manifest) {
     fprintf(stderr, "rupa go: gagal menulis %s\n", manifestPath);
     goAssetListFree(&assets);
+    goWasmImportsFree(&imports);
     return 1;
   }
   size_t moff = 0;
@@ -1614,6 +1868,17 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
   }
   if (mok) {
     mok = goBufAddf(manifest, mcap, &moff,
+                    "  \"capabilities\": [");
+  }
+  for (size_t i = 0; mok && i < imports.count; i++) {
+    mok = goBufAddf(manifest, mcap, &moff, "%s\"%s.%s\"", i ? ", " : "",
+                    imports.items[i].module, imports.items[i].name);
+  }
+  if (mok) {
+    mok = goBufAddf(manifest, mcap, &moff, "],\n");
+  }
+  if (mok) {
+    mok = goBufAddf(manifest, mcap, &moff,
                     "  \"generated_js\": 1\n"
                     "}\n");
   }
@@ -1621,9 +1886,11 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
     fprintf(stderr, "rupa go: gagal menulis %s\n", manifestPath);
     free(manifest);
     goAssetListFree(&assets);
+    goWasmImportsFree(&imports);
     return 1;
   }
   free(manifest);
+  goWasmImportsFree(&imports);
 
   if (!quiet) {
     printf("web: %zu bytes app.wasm (build %016llx)\n", wasmBytes,
@@ -2049,8 +2316,7 @@ int goCompile(const char *paths[], int length) {
       return serveRun(servePath, opt.path, port, opt.detail || specDebug,
                       spec.hot.reload, hotPaths, hotCount);
     }
-    status = goRunFile(opt.path, &opt);
-    if (status != 0) return status;
+    goDevProbeRun(opt.path, &opt);
     status = goDevServer(&spec, opt.path);
   } else {
     status = goRunFile(opt.path, &opt);

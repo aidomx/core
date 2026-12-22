@@ -134,19 +134,13 @@ rupa spec -d           Decrypt .spec -> .spec.example
 ---endproject
 
 ---module
-Module commands
+Modules
 
-rupa add [-g] <name> <path> [version]   Install a module
-rupa remove [-g] <name>                 Remove a module
-rupa update [-g] <name> <path>          Update a module
+Import one:      import math from rupa
+Import several:  import os, math from rupa
+Inspect exports: modhelp("math")
 
-List installed modules with `bade list` (local) or `bade list -g` (global).
-
--g installs to the global archive: ~/.rupa/rupa_modules.tar.gz
-without -g, modules are stored locally: ./modules/rupa_modules.tar.gz
-
-Import local:  import name from name
-Import global: import name from rupa.name
+Available modules:
 ---endmodule
 
 ---repl
