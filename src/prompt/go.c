@@ -1712,6 +1712,106 @@ static bool goAssetScanDir(const char *srcDir, const char *relBase,
   return ok;
 }
 
+/* Sisipkan query `?v=<hash>` pada referensi `assets/style.css` di HTML.
+ * Dipakai untuk halaman SSR hasil serveBuild agar cache busting sama
+ * dengan shell client-only dan manifest. */
+static char *goHtmlRewriteCssHash(const char *html, uint64_t hash) {
+  static const char needle[] = "assets/style.css";
+  const size_t nlen = sizeof(needle) - 1;
+  char query[32];
+  int qn = snprintf(query, sizeof(query), "?v=%016llx",
+                    (unsigned long long)hash);
+  if (qn <= 0 || (size_t)qn >= sizeof(query)) return NULL;
+  size_t qlen = (size_t)qn;
+  size_t hlen = strlen(html);
+  size_t hits = 0;
+  for (const char *q = html; (q = strstr(q, needle)) != NULL; q += nlen) {
+    const char *after = q + nlen;
+    unsigned char prev = q > html ? (unsigned char)q[-1] : 0;
+    bool boundary =
+        q == html || !(isalnum(prev) || prev == '_' || prev == '-');
+    if (boundary && (*after == '"' || *after == '\'')) hits++;
+  }
+  if (hits == 0) {
+    char *copy = malloc(hlen + 1);
+    if (copy) memcpy(copy, html, hlen + 1);
+    return copy;
+  }
+  char *out = malloc(hlen + hits * qlen + 1);
+  if (!out) return NULL;
+  size_t used = 0;
+  const char *p = html;
+  while (*p) {
+    const char *hit = strstr(p, needle);
+    if (!hit) {
+      size_t rem = strlen(p);
+      if (rem) memcpy(out + used, p, rem);
+      used += rem;
+      break;
+    }
+    size_t pre = (size_t)(hit - p);
+    if (pre) memcpy(out + used, p, pre);
+    used += pre;
+    const char *after = hit + nlen;
+    unsigned char prev = hit > html ? (unsigned char)hit[-1] : 0;
+    bool boundary =
+        hit == html || !(isalnum(prev) || prev == '_' || prev == '-');
+    memcpy(out + used, hit, nlen);
+    used += nlen;
+    if (boundary && (*after == '"' || *after == '\'')) {
+      memcpy(out + used, query, qlen);
+      used += qlen;
+    }
+    p = after;
+  }
+  out[used] = '\0';
+  return out;
+}
+
+static bool goHtmlRewriteDir(const char *dir, uint64_t hash, int depth) {
+  if (depth > 12) return true;
+  DIR *d = opendir(dir);
+  if (!d) return false;
+  bool ok = true;
+  struct dirent *e;
+  while (ok && (e = readdir(d)) != NULL) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    char path[PATH_MAX * 2];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+    if (n < 0 || (size_t)n >= sizeof(path)) continue;
+    struct stat st;
+    if (stat(path, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      ok = goHtmlRewriteDir(path, hash, depth + 1);
+    } else if (S_ISREG(st.st_mode)) {
+      const char *dot = strrchr(e->d_name, '.');
+      if (!dot || strcmp(dot, ".html")) continue;
+      char *html = goReadAllFile(path);
+      if (!html) {
+        ok = false;
+        break;
+      }
+      char *next = goHtmlRewriteCssHash(html, hash);
+      if (!next) {
+        free(html);
+        ok = false;
+        break;
+      }
+      if (strcmp(html, next) != 0 &&
+          !goWriteFileAtomic(path, next, strlen(next))) {
+        free(html);
+        free(next);
+        ok = false;
+        break;
+      }
+      free(html);
+      free(next);
+    }
+  }
+  closedir(d);
+  return ok;
+}
+
 static bool goBufAddf(char *buf, size_t cap, size_t *off, const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -2300,6 +2400,30 @@ int goCompile(const char *paths[], int length) {
         return 0;
       }
       if (s != 0) return s;
+
+      /* Halaman SSR ditulis serve.rp dengan link `/assets/style.css` tanpa
+       * query hash; sisipkan `?v=<hash>` agar sama dengan shell/manifest. */
+      char stylePath[PATH_MAX * 2];
+      if (goJoinPath(stylePath, sizeof(stylePath), buildDest,
+                     "assets/style.css")) {
+        struct stat cst;
+        if (stat(stylePath, &cst) == 0 && S_ISREG(cst.st_mode)) {
+          char *css = goReadAllFile(stylePath);
+          if (!css) {
+            fprintf(stderr, "rupa go: gagal membaca %s\n", stylePath);
+            return 1;
+          }
+          uint64_t cssHash =
+              goFnv1a((const unsigned char *)css, (size_t)cst.st_size);
+          free(css);
+          if (!goHtmlRewriteDir(buildDest, cssHash, 0)) {
+            fprintf(stderr,
+                    "rupa go: gagal menyisipkan hash assets/style.css di %s\n",
+                    buildDest);
+            return 1;
+          }
+        }
+      }
 
       char rupaDir[PATH_MAX * 2 + 16];
       char src[PATH_MAX * 2 + 16];
