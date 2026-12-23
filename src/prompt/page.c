@@ -452,7 +452,10 @@ static RuntimeValue pageCallEntry(RuntimeValue fn, RuntimeValue self,
   }
 
   InterpreterResult result = interpretNode(function->node, function->body, local, error);
-  if (result.flow == FLOW_RETURN) return result.value;
+  if (result.flow == FLOW_RETURN) {
+    if (!interpretCheckReturn(function, result, error)) return valueNull();
+    return result.value;
+  }
   if (result.flow == FLOW_NORMAL && pageBodyEndsWithExpression(function->node, function->body))
     return result.value;
   return valueNull();

@@ -897,6 +897,46 @@ static const char *goFindEntry(const char *explicitPath) {
   return NULL;
 }
 
+/* Entry client WASM (mode SSR + hydrate): `<root>/app/client.rp`.
+ * Bila ada, file ini yang dikompilasi ke app.wasm; `app/main.rp` tetap
+ * dipakai server untuk merender halaman lewat rupa.view. */
+static const char *goFindClientEntry(void) {
+  static char buf[PATH_MAX];
+  char full[PATH_MAX + 64];
+  snprintf(full, sizeof(full), "%s/app/client.rp", goProjectRoot());
+  struct stat st;
+  if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
+  int n = snprintf(buf, sizeof(buf), "%s", full);
+  if (n < 0 || n >= (int)sizeof(buf)) return NULL;
+  return buf;
+}
+
+static bool goWriteFileAtomic(const char *path, const void *data, size_t len);
+static uint64_t goWatchHash(const char *root, int *count);
+
+static bool goCopyFileTo(const char *src, const char *dst) {
+  struct stat st;
+  if (stat(src, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  char *data = goReadAllFile(src);
+  if (!data) return false;
+  bool ok = goWriteFileAtomic(dst, data, (size_t)st.st_size);
+  free(data);
+  return ok;
+}
+
+/* Gabungkan path `a/b` ke out; return false bila hasil tidak muat. */
+static bool goJoinPath(char *out, size_t cap, const char *a, const char *b) {
+  if (!out || cap == 0 || !a || !b) return false;
+  size_t alen = strlen(a);
+  size_t blen = strlen(b);
+  if (alen + 1 + blen + 1 > cap) return false;
+  memcpy(out, a, alen);
+  out[alen] = '/';
+  memcpy(out + alen + 1, b, blen);
+  out[alen + 1 + blen] = '\0';
+  return true;
+}
+
 /* ==================== target list ==================== */
 
 /* Tambah target ke opt (validasi); target pertama yang menang —
@@ -1162,7 +1202,10 @@ static int goCompileWasmEntry(const char *path, const char *output) {
   }
 
   IRModule *ir = createIR();
-  if (!ir || !rewrite(node, -1, ir)) {
+  rewriteSetWasmStdlib(true);
+  bool rewritten = ir && rewrite(node, -1, ir);
+  rewriteSetWasmStdlib(false);
+  if (!rewritten) {
     printErrors(state->error);
     return 1;
   }
@@ -1749,6 +1792,14 @@ static int goWasmEmit(const GoSpec *spec, const char *entry, const char *dest,
   }
   uint64_t buildId = goFnv1a(wasmData, wasmBytes);
   free(wasmData);
+  if (dev) {
+    /* Mode dev: build id juga mencerminkan perubahan sumber .rp/.rpx/spec
+     * (bukan hanya byte wasm), supaya perubahan template SSR tetap memicu
+     * reload bridge walau app.wasm tidak berubah. */
+    int srcCount = 0;
+    uint64_t srcHash = goWatchHash(goProjectRoot(), &srcCount);
+    buildId ^= srcHash * 1099511628211ULL;
+  }
   if (!importsOk) {
     remove(wasmTmp);
     goWasmImportsFree(&imports);
@@ -2230,7 +2281,53 @@ int goCompile(const char *paths[], int length) {
     }
 
     if (wasmWeb) {
-      return goWasmEmit(&spec, opt.path, buildDest, false, false, opt.auditJs);
+      const char *clientEntry = goFindClientEntry();
+      const char *wasmEntry = clientEntry ? clientEntry : opt.path;
+      int w = goWasmEmit(&spec, wasmEntry, buildDest, false, false, opt.auditJs);
+      if (w != 0) return w;
+      char serveBuf[PATH_MAX + 32];
+      snprintf(serveBuf, sizeof(serveBuf), "%s/serve.rp", goProjectRoot());
+      if (!clientEntry || !goFileExists(serveBuf)) return 0;
+
+      /* SSR + hydrate: halaman statis dari serve.rp menimpa shell
+       * index.html; bridge & wasm tetap di dist dan disalin ke
+       * dist/__rupa agar URL relatif terhadap bridge menemukan aset. */
+      int s = serveBuild(serveBuf, buildDest, buildBase,
+                         opt.detail || specRelease);
+      if (s == 2) {
+        if (opt.detail || specRelease)
+          printf("rupa go: build: serve.rp bukan app-style — shell wasm dipakai\n");
+        return 0;
+      }
+      if (s != 0) return s;
+
+      char rupaDir[PATH_MAX * 2 + 16];
+      char src[PATH_MAX * 2 + 16];
+      char dst[PATH_MAX * 2 + 16];
+      if (!goJoinPath(rupaDir, sizeof(rupaDir), buildDest, "__rupa")) {
+        fprintf(stderr, "rupa go: path terlalu panjang: %s/__rupa\n", buildDest);
+        return 1;
+      }
+      goMkdirP(rupaDir);
+      if (!goJoinPath(src, sizeof(src), buildDest, "manifest.json") ||
+          !goJoinPath(dst, sizeof(dst), rupaDir, "manifest.json")) {
+        fprintf(stderr, "rupa go: path terlalu panjang\n");
+        return 1;
+      }
+      if (!goCopyFileTo(src, dst)) {
+        fprintf(stderr, "rupa go: gagal menyalin %s\n", dst);
+        return 1;
+      }
+      if (!goJoinPath(src, sizeof(src), buildDest, "app.wasm") ||
+          !goJoinPath(dst, sizeof(dst), rupaDir, "app.wasm")) {
+        fprintf(stderr, "rupa go: path terlalu panjang\n");
+        return 1;
+      }
+      if (!goCopyFileTo(src, dst)) {
+        fprintf(stderr, "rupa go: gagal menyalin %s\n", dst);
+        return 1;
+      }
+      return 0;
     }
 
     bool handled = false;
@@ -2273,17 +2370,54 @@ int goCompile(const char *paths[], int length) {
     if (wasmWeb) {
       char wasmDest[PATH_MAX * 2];
       goBuildDestPath(&spec, wasmDest, sizeof(wasmDest));
-      status = goWasmEmit(&spec, opt.path, wasmDest, true, false, opt.auditJs);
+      const char *clientEntry = goFindClientEntry();
+      const char *wasmEntry = clientEntry ? clientEntry : opt.path;
+      char wasmServeBuf[PATH_MAX + 32];
+      snprintf(wasmServeBuf, sizeof(wasmServeBuf), "%s/serve.rp", goProjectRoot());
+      const char *wasmServePath = goFileExists(wasmServeBuf) ? wasmServeBuf : NULL;
+      bool ssrHydrate = clientEntry != NULL && wasmServePath != NULL;
+
+      status = goWasmEmit(&spec, wasmEntry, wasmDest, true, false, opt.auditJs);
       if (status != 0) return status;
       int port = atoi(spec.settings.port ? spec.settings.port : "8000");
       if (port <= 0 || port > 65535) port = 8000;
-      printf("serve: http://127.0.0.1:%d (web wasm — %s)\n", port, wasmDest);
+
+      if (!ssrHydrate) {
+        printf("serve: http://127.0.0.1:%d (web wasm — %s)\n", port, wasmDest);
+        if (spec.hot.reload) {
+          printf("watch: aktif — perubahan .rp/.rpx/spec memicu rebuild + "
+                 "reload\n");
+          goWasmWatchStart(&spec, wasmEntry, wasmDest);
+        }
+        return httpRunDefaultDev(NULL, wasmDest, port, spec.hot.reload);
+      }
+
+      /* SSR + hydrate: halaman dirender serve.rp + rupa.view; client.rp
+       * hanya hydrate DOM yang sudah ada. Hot reload memakai watcher
+       * serveRun (server dijalankan ulang) + watcher wasm (manifest build
+       * berubah → bridge reload). */
+      printf("serve: http://127.0.0.1:%d (ssr + hydrate wasm — %s)\n", port,
+             wasmDest);
+      const char *hotPaths[GO_SPEC_MAX_HOT];
+      char hotBuf[GO_SPEC_MAX_HOT][PATH_MAX * 2];
+      int hotCount = spec.hot.listCount;
+      if (hotCount > GO_SPEC_MAX_HOT) hotCount = GO_SPEC_MAX_HOT;
+      for (int i = 0; i < hotCount; i++) {
+        const char *p = spec.hot.list[i];
+        if (p[0] == '/')
+          snprintf(hotBuf[i], sizeof(hotBuf[i]), "%s", p);
+        else
+          snprintf(hotBuf[i], sizeof(hotBuf[i]), "%s/%s",
+                   spec.root ? spec.root : ".", p);
+        hotPaths[i] = hotBuf[i];
+      }
       if (spec.hot.reload) {
         printf("watch: aktif — perubahan .rp/.rpx/spec memicu rebuild + "
                "reload\n");
-        goWasmWatchStart(&spec, opt.path, wasmDest);
+        goWasmWatchStart(&spec, wasmEntry, wasmDest);
       }
-      return httpRunDefaultDev(NULL, wasmDest, port, spec.hot.reload);
+      return serveRun(wasmServePath, opt.path, port, opt.detail || specDebug,
+                      spec.hot.reload, hotPaths, hotCount);
     }
     if (staticSite) {
       int port = atoi(spec.settings.port ? spec.settings.port : "8000");

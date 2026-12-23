@@ -679,7 +679,10 @@ int run(const char *paths[], int length) {
       IRModule *ir = createIR();
 
       profileStart = activeProfile ? profileNow() : 0.0;
-      if (!ir || !rewrite(node, -1, ir)) {
+      rewriteSetWasmStdlib(backend == BACKEND_WASM);
+      bool rewritten = ir && rewrite(node, -1, ir);
+      rewriteSetWasmStdlib(false);
+      if (!rewritten) {
         addSourceErrorAt(
           state->error,
           "IRError",
