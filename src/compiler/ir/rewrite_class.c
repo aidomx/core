@@ -114,7 +114,11 @@ static void classScanName(IRBuilder *b, Node *node, const AstNode *a, int id) {
   /* Kontrak `: StructType` — field struct ikut menjadi field instance
    * agar `this.set(args[0])` / akses field punya slot yang dikenal. */
   if (a->asClass.type >= 0) {
-    const char *tn = nodeName(node, a->asClass.type);
+    char typeBuf[256];
+    const char *tn = formatAstTypeName(node, a->asClass.type, typeBuf, sizeof(typeBuf))
+                         ? typeBuf
+                         : nodeName(node, a->asClass.type);
+    if (tn && !strcmp(tn, "void")) ci->voidClass = true;
     ClassInfo *sc = tn ? classLookup(b, tn) : NULL;
     if (sc && !sc->isClass) {
       for (int i = 0; i < sc->fieldCount; i++)
@@ -460,6 +464,9 @@ static void classBuildMethod(IRBuilder *b, Node *node, ClassInfo *ci, ClassMetho
     if (rt && !strcmp(rt, "void")) retT = irTypeCreate(IR_TYPE_VOID, "void", 0);
     else if (rt && !strcmp(rt, "object")) retT = irTypeCreate(IR_TYPE_OBJECT, "object", 0);
     else if (rt) retT = irTypeCreate(IR_TYPE_VOID, rt, 0);
+  } else if (ci->voidClass && m->name && !strcmp(m->name, "construct")) {
+    /* Class `Name: void` — construct() implisit void (method lain bebas). */
+    retT = irTypeCreate(IR_TYPE_VOID, "void", 0);
   }
 
   IRFunction *fn = irFunctionCreate(b->module, m->irName, retT);

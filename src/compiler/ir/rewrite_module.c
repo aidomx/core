@@ -38,6 +38,11 @@ typedef struct ModuleName {
   bool pub;
 } ModuleName;
 
+typedef struct ModuleNamespaceMember {
+  char *key; /* "alias.member" */
+  char *funcName;
+} ModuleNamespaceMember;
+
 struct ModuleState {
   ModuleCacheEntry *entries;
   int count;
@@ -46,11 +51,87 @@ struct ModuleState {
   char **loading;
   int loadingCount;
   int loadingCap;
+  ModuleNamespaceMember *nsMembers;
+  int nsCount;
+  int nsCap;
 };
+
+static _Thread_local bool g_wasmStdlib = false;
+
+void rewriteSetWasmStdlib(bool enabled) { g_wasmStdlib = enabled; }
+
+static bool moduleFileExists(const char *path);
+static bool moduleStartsWith(const char *s, const char *p);
+static void moduleDirOf(const char *path, char *out, size_t cap);
 
 static ModuleState *moduleStateOf(IRBuilder *b) {
   if (!b->moduleState) b->moduleState = gccalloc(1, sizeof(ModuleState));
   return (ModuleState *)b->moduleState;
+}
+
+static bool moduleResolveWasmShim(const char *source, char *out, size_t cap) {
+  if (!moduleStartsWith(source, "rupa.")) return false;
+  const char *pkg = source + 5;
+  if (!*pkg || strchr(pkg, '/')) return false;
+  const char *idx = stdlibFindModule(pkg);
+  if (!idx || !*idx) return false;
+  char dir[PATH_MAX * 2];
+  moduleDirOf(idx, dir, sizeof(dir));
+  char buf[PATH_MAX * 3];
+  snprintf(buf, sizeof(buf), "%s/wasm.rp", dir);
+  if (!moduleFileExists(buf)) return false;
+  size_t len = strlen(buf);
+  if (!out || cap == 0 || len + 1 > cap) return false;
+  memcpy(out, buf, len + 1);
+  return true;
+}
+
+bool moduleNamespaceLookup(IRBuilder *b, const char *alias, const char *member,
+                           const char **funcOut) {
+  if (!b || !b->moduleState || !alias || !member) return false;
+  ModuleState *ms = (ModuleState *)b->moduleState;
+  char key[512];
+  snprintf(key, sizeof(key), "%s.%s", alias, member);
+  for (int i = 0; i < ms->nsCount; i++)
+    if (ms->nsMembers[i].key && !strcmp(ms->nsMembers[i].key, key)) {
+      if (funcOut) *funcOut = ms->nsMembers[i].funcName;
+      return true;
+    }
+  return false;
+}
+
+static bool moduleNamespaceBind(IRBuilder *b, const char *alias, ModuleCacheEntry *ce) {
+  if (!alias || !*alias || !ce) return false;
+  ModuleState *ms = moduleStateOf(b);
+  int bound = 0;
+  for (int i = 0; i < ce->count; i++) {
+    ModuleExport *me = &ce->exports[i];
+    if (me->kind != 0 || !me->name || !me->funcName) continue;
+    char key[512];
+    snprintf(key, sizeof(key), "%s.%s", alias, me->name);
+    bool exists = false;
+    for (int k = 0; k < ms->nsCount; k++)
+      if (ms->nsMembers[k].key && !strcmp(ms->nsMembers[k].key, key)) {
+        ms->nsMembers[k].funcName = gcstrdup(me->funcName);
+        exists = true;
+        break;
+      }
+    if (exists) {
+      bound++;
+      continue;
+    }
+    if (ms->nsCount >= ms->nsCap) {
+      ms->nsCap = ms->nsCap ? ms->nsCap * 2 : 8;
+      ms->nsMembers = gcrealloc(ms->nsMembers,
+                                sizeof(ModuleNamespaceMember) * (size_t)ms->nsCap);
+      if (!ms->nsMembers) return false;
+    }
+    ms->nsMembers[ms->nsCount].key = gcstrdup(key);
+    ms->nsMembers[ms->nsCount].funcName = gcstrdup(me->funcName);
+    ms->nsCount++;
+    bound++;
+  }
+  return bound > 0;
 }
 
 static bool moduleFileExists(const char *path) {
@@ -574,21 +655,38 @@ bool buildModuleDecl(IRBuilder *b, Node *node, const AstNode *a, int id) {
   const char *source = a->mod.source;
   if (!source || !*source) return false;
   if (a->mod.sourceAlias || a->mod.policyCount > 0) return false;
-  if (!moduleStartsWith(source, "./") && !moduleStartsWith(source, "../") && source[0] != '/')
-    return false; /* stdlib rupa.* belum didukung di standalone WASM */
+  bool localSource = moduleStartsWith(source, "./") || moduleStartsWith(source, "../") ||
+                     source[0] == '/';
+  bool wasmShim = false;
+  char path[PATH_MAX * 2];
+  if (localSource) {
+    if (!moduleResolvePath(source, b->sourcePath, path, sizeof(path))) return false;
+  } else {
+    /* Stdlib `rupa.*` hanya saat target WASM: pakai adapter
+     * `rupamod/<pkg>/wasm.rp` yang seluruh isinya memanggil builtin host
+     * (dom*, dst.) sehingga IR murni. */
+    if (!g_wasmStdlib || !moduleResolveWasmShim(source, path, sizeof(path))) return false;
+    wasmShim = true;
+  }
   for (int i = 0; i < a->mod.entryCount; i++) {
     AstModEntry *e = &a->mod.entries[i];
-    if (e->type != MOD_ID || e->childrens) return false;
-    if (!e->name) return false;
+    if (e->childrens) return false;
+    if (wasmShim && e->type == MOD_WILD) {
+      if (!e->key) return false;
+      continue;
+    }
+    if (e->type != MOD_ID || !e->name) return false;
   }
 
-  char path[PATH_MAX * 2];
-  if (!moduleResolvePath(source, b->sourcePath, path, sizeof(path))) return false;
   ModuleState *ms = moduleStateOf(b);
   ModuleCacheEntry *ce = moduleCacheFind(ms, path);
+  bool nsImport = false;
   Node *parsed = NULL;
   if (ce && ce->built) {
     /* sudah di-inline sebelumnya; langsung pakai export cache */
+    if (wasmShim && a->mod.entryCount == 1 && a->mod.entries[0].type == MOD_ID &&
+        !moduleLookupExport(ce, a->mod.entries[0].name, NULL))
+      nsImport = true;
   } else {
     if (moduleIsLoading(ms, path)) return false;
     parsed = moduleParseFile(path);
@@ -600,7 +698,15 @@ bool buildModuleDecl(IRBuilder *b, Node *node, const AstNode *a, int id) {
     moduleCollectNames(parsed, root, &all, &allCount);
     ExportNameList ex = {0};
     if (!moduleComputeExportNames(parsed, root, all, allCount, &ex)) return false;
+    bool hasWildcard = a->mod.entryCount == 1 && a->mod.entries[0].type == MOD_WILD;
+    if (hasWildcard) {
+      nsImport = true;
+    } else if (wasmShim && a->mod.entryCount == 1 && a->mod.entries[0].type == MOD_ID &&
+               !exportListHas(&ex, a->mod.entries[0].name)) {
+      nsImport = true;
+    }
     for (int i = 0; i < a->mod.entryCount; i++) {
+      if (nsImport) break;
       const char *want = a->mod.entries[i].name;
       bool found = false;
       for (int k = 0; k < ex.count; k++)
@@ -614,6 +720,12 @@ bool buildModuleDecl(IRBuilder *b, Node *node, const AstNode *a, int id) {
     }
     ce = moduleInline(b, path, parsed);
     if (!ce) return false;
+  }
+
+  if (nsImport) {
+    AstModEntry *e = &a->mod.entries[0];
+    const char *alias = e->key ? e->key : e->name;
+    return moduleNamespaceBind(b, alias, ce);
   }
 
   for (int i = 0; i < a->mod.entryCount; i++) {

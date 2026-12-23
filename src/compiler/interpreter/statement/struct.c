@@ -262,7 +262,11 @@ InterpreterResult interpretStruct(Node *node, AstNode *ast, RuntimeEnv *env,
  * oleh interpretCall). Instantiation `c = Counter({...})` (opsional)
  * membuat instance BARU dengan construct(args) — lihat interpretCall.
  * ===================================================================== */
-static RuntimeValue classBuildInstance(Node *node, AstNode *ast, RuntimeEnv *env);
+static RuntimeValue classBuildInstance(Node *node, AstNode *ast, RuntimeEnv *env,
+                                       Error *error);
+static const char *classMethodName(Node *node, AstNode *method);
+static RuntimeValue classBuildMethodValue(Node *node, AstNode *classAst, AstNode *method,
+                                          RuntimeEnv *env, Error *error, bool classVoid);
 
 /* Panggil method construct() otomatis — constructor ditetapkan
  * (design/new_class.txt poin 3). `this` = instance. args optional:
@@ -338,7 +342,8 @@ void classRunConstructExt(Node *node, RuntimeValue instance, RuntimeEnv *env,
              args.type == VALUE_NULL ? valueArray(NULL, 0) : args);
   }
 
-  interpretNode(fn->node, fn->body, local, error);
+  InterpreterResult r = interpretNode(fn->node, fn->body, local, error);
+  if (!interpretCheckReturn(fn, r, error)) return;
 }
 
 InterpreterResult interpretClass(Node *node, AstNode *ast, RuntimeEnv *env,
@@ -377,7 +382,7 @@ InterpreterResult interpretClass(Node *node, AstNode *ast, RuntimeEnv *env,
 
     /* Instance object (langkah 2 this/closure): object sudah ada
      * sejak deklarasi — tanpa `new`, tanpa instantiation. */
-    RuntimeValue instance = classBuildInstance(node, ast, env);
+    RuntimeValue instance = classBuildInstance(node, ast, env, error);
     if (instance.type == VALUE_OBJECT) {
       semSet(env, name, instance);
       /* `pub class ...` / `pub Name: Type {}`: binding publik — ikut
@@ -424,12 +429,47 @@ static void classAppendEntry(struct RuntimeObjectEntry **entries, const char *ke
   tail->next = e;
 }
 
-static RuntimeValue classBuildInstance(Node *node, AstNode *ast, RuntimeEnv *env) {
+static const char *classMethodName(Node *node, AstNode *method) {
+  if (!node || !method || method->type != NODE_FUNCTION_DECL) return NULL;
+  int nid = method->function.name;
+  if (nid < 0 || nid >= node->length) return NULL;
+  AstNode *fn = &node->ast[nid];
+  if (fn->type == NODE_IDENTIFIER) return fn->identifier.name;
+  if (fn->type == NODE_LITERAL_ID) return fn->string.value;
+  return NULL;
+}
+
+/* Bangun RuntimeFunction method + terapkan aturan implisit class :
+ * `Name: void` — `construct()` tanpa anotasi return diperlakukan void
+ * (return nilai = TypeError); method lain tetap bebas (Moment/Greeter). */
+static RuntimeValue classBuildMethodValue(Node *node, AstNode *classAst, AstNode *method,
+                                          RuntimeEnv *env, Error *error, bool classVoid) {
+  InterpreterResult fr = interpretFunction(node, method, env, error);
+  if (fr.value.type != VALUE_FUNCTION || !fr.value.as.function)
+    return valueNull();
+  if (classVoid && method->function.returnType < 0 &&
+      classAst && classAst->asClass.type >= 0) {
+    const char *mname = classMethodName(node, method);
+    if (mname && !strcmp(mname, "construct"))
+      fr.value.as.function->returnType = classAst->asClass.type;
+  }
+  return fr.value;
+}
+
+static RuntimeValue classBuildInstance(Node *node, AstNode *ast, RuntimeEnv *env,
+                                       Error *error) {
   struct RuntimeObjectEntry *entries = NULL;
 
   const char *createdName = NULL;
   const char *selfName = NULL;
   int inputHandlerId = -1; /* body node method ber-marker @input */
+  bool classVoid = false;
+  if (ast->asClass.type >= 0) {
+    char typeName[256];
+    if (formatAstTypeName(node, ast->asClass.type, typeName, sizeof(typeName)) &&
+        !strcmp(typeName, "void"))
+      classVoid = true;
+  }
   if (ast->asClass.name >= 0 && ast->asClass.name < node->length) {
     AstNode *n = &node->ast[ast->asClass.name];
     if (n->type == NODE_IDENTIFIER)
@@ -448,14 +488,10 @@ static RuntimeValue classBuildInstance(Node *node, AstNode *ast, RuntimeEnv *env
 
         if (s->type == NODE_FUNCTION_DECL) {
           /* Method: closure = env deklarasi class (sejajar interpretFunction). */
-          InterpreterResult fr = interpretFunction(node, s, env, NULL);
-          if (fr.value.type != VALUE_FUNCTION) continue;
-          AstNode *fn = &node->ast[s->function.name];
-          const char *mname =
-              fn && fn->type == NODE_IDENTIFIER     ? fn->identifier.name
-              : (fn && fn->type == NODE_LITERAL_ID) ? fn->string.value
-                                                    : "anonymous";
-          classAppendEntry(&entries, mname, fr.value);
+          RuntimeValue mv = classBuildMethodValue(node, ast, s, env, error, classVoid);
+          if (mv.type != VALUE_FUNCTION) continue;
+          const char *mname = classMethodName(node, s);
+          classAppendEntry(&entries, mname ? mname : "anonymous", mv);
         } else if (s->type == NODE_MARKER && s->asClass.body >= 0) {
           /* @created (design/new_class.txt poin 4): method ber-marker —
            * method tetap di-build sebagai entry biasa; body marker
@@ -463,14 +499,11 @@ static RuntimeValue classBuildInstance(Node *node, AstNode *ast, RuntimeEnv *env
            * interpretClass (butuh nama class). */
           AstNode *inner = &node->ast[s->asClass.body];
           if (inner->type == NODE_FUNCTION_DECL) {
-            InterpreterResult fr = interpretFunction(node, inner, env, NULL);
-            if (fr.value.type == VALUE_FUNCTION) {
-              AstNode *fn = &node->ast[inner->function.name];
-              const char *mname =
-                  fn && fn->type == NODE_IDENTIFIER     ? fn->identifier.name
-                  : (fn && fn->type == NODE_LITERAL_ID) ? fn->string.value
-                                                        : "anonymous";
-              classAppendEntry(&entries, mname, fr.value);
+            RuntimeValue mv =
+                classBuildMethodValue(node, ast, inner, env, error, classVoid);
+            if (mv.type == VALUE_FUNCTION) {
+              const char *mname = classMethodName(node, inner);
+              classAppendEntry(&entries, mname ? mname : "anonymous", mv);
               /* Marker @created: catat nama method untuk lifecycle. */
               if (s->asClass.name >= 0 && s->asClass.name < node->length) {
                 AstNode *mn = &node->ast[s->asClass.name];
@@ -543,10 +576,10 @@ static RuntimeValue classBuildInstance(Node *node, AstNode *ast, RuntimeEnv *env
   if (createdName)
     classAppendEntry(&entries, "_created", valueString(createdName));
   if (inputHandlerId >= 0) {
-    InterpreterResult fr =
-        interpretFunction(node, &node->ast[inputHandlerId], env, NULL);
-    if (fr.value.type == VALUE_FUNCTION)
-      classAppendEntry(&entries, "_inputfn", fr.value);
+    RuntimeValue mv =
+        classBuildMethodValue(node, ast, &node->ast[inputHandlerId], env, error, classVoid);
+    if (mv.type == VALUE_FUNCTION)
+      classAppendEntry(&entries, "_inputfn", mv);
   }
 
   return valueObject(entries);
@@ -579,5 +612,6 @@ void classRunLifecycle(Node *node, RuntimeValue instance, RuntimeEnv *env,
       semSet(local, pname,
              args.type == VALUE_NULL ? valueArray(NULL, 0) : args);
   }
-  interpretNode(fn->node, fn->body, local, error);
+  InterpreterResult r = interpretNode(fn->node, fn->body, local, error);
+  interpretCheckReturn(fn, r, error);
 }

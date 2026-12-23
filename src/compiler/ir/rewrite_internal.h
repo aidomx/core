@@ -42,6 +42,7 @@ typedef struct ClassInfo {
   char *name;
   char *parent;
   bool isClass; /* false = struct (hanya metadata field) */
+  bool voidClass; /* `Name: void`: construct() tanpa anotasi = void */
   bool unsupported;
   bool methodsBuilt;
   int declId;
@@ -111,6 +112,13 @@ void scopeBind(IRBuilder *b, const char *name, IRValue *value);
 void scopeSetType(IRBuilder *b, const char *name, const char *type);
 void scopePush(IRBuilder *b);
 void scopePop(IRBuilder *b);
+
+/* ==================== rewrite_module.c ==================== */
+
+/* Namespace import modul stdlib WASM (`import dom from rupa.dom`):
+ * cari fungsi ekspor `alias.member`. */
+bool moduleNamespaceLookup(IRBuilder *b, const char *alias, const char *member,
+                           const char **funcOut);
 
 /* ==================== rewrite_builder.c ==================== */
 

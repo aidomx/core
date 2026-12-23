@@ -12,6 +12,25 @@
  * menjadi blok + branch (phi-less: store default sebelum branch).
  * ============================================================ */
 
+/* Nama builtin host WASM (maps/host-abi.md). Di dalam modul yang
+ * di-inline, nama ini tidak boleh ikut di-prefix menjadi slot lokal:
+ * backend mengenalinya dari nama mentah untuk memilih helper host. */
+static bool isHostBuiltinName(const char *name) {
+  static const char *names[] = {
+      "toString", "domQuery", "domCreate", "domText", "domSetText",
+      "domSetAttr", "domAppend", "domOn", "logWrite", "storageGet",
+      "storageSet", "nowMs", "random", "timerSet", "timerClear",
+      "queueMicrotask", "domSetProp", "domInsertBefore", "domRemove",
+      "domMove", "domOff", "domFocus", "domScrollIntoView",
+      "domBatchBegin", "domBatchEnd", "netFetch", "netAbort", "navPush",
+      "navReplace", "navCurrent", "domValue",
+  };
+  if (!name) return false;
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    if (!strcmp(names[i], name)) return true;
+  return false;
+}
+
 /* Kumpulkan segmen rantai pipe nested-kiri (parseBinary) menjadi
  * urutan source (kiri->kanan). Return jumlah segmen; segs diisi id AST. */
 int pipeSegments(Node *node, int id, int *segs, int cap) {
@@ -234,6 +253,30 @@ IRValue *buildNode(IRBuilder *b, int id) {
       if (buildNewValue(b, node, id, a, &nv)) return cacheOp(b, id, nv);
     }
     if (calleeNode->type == NODE_MEMBER) {
+      /* Namespace modul WASM (`dom.text(...)`): panggil langsung fungsi
+       * hasil inline modul, tanpa object perantara. */
+      int objId = calleeNode->member.object;
+      const char *key = nodeName(node, calleeNode->member.member);
+      const char *objName = NULL;
+      if (objId >= 0 && objId < node->length) {
+        AstNode *oa = &node->ast[objId];
+        if (oa->type == NODE_IDENTIFIER) objName = oa->identifier.name;
+        else if (oa->type == NODE_LITERAL_ID) objName = oa->string.value;
+      }
+      const char *nsFunc = NULL;
+      if (objName && key && moduleNamespaceLookup(b, objName, key, &nsFunc) && nsFunc) {
+        IRValue **args = NULL;
+        if (a->call.length > 0) {
+          args = gccalloc((size_t)a->call.length, sizeof(IRValue *));
+          if (!args) return irNull(NULL);
+          for (int i = 0; i < a->call.length; i++)
+            args[i] = buildNode(b, a->call.args[i]);
+        }
+        IRValue *res = irTemp(nullType());
+        irEmit(b->block, irCall(res, irFunctionValue(nullType(), nsFunc), args,
+                                (size_t)a->call.length));
+        return cacheOp(b, id, res);
+      }
       IRValue *mv = NULL;
       if (buildMemberCall(b, node, id, a, &mv)) return cacheOp(b, id, mv);
     }
@@ -248,7 +291,11 @@ IRValue *buildNode(IRBuilder *b, int id) {
       irEmit(b->block, in);
       return res;
     }
-    IRValue *callee = buildNode(b, a->call.callee);
+    IRValue *callee;
+    if (calleeName && isHostBuiltinName(calleeName) && !scopeFind(b, calleeName))
+      callee = irFunctionValue(nullType(), calleeName);
+    else
+      callee = buildNode(b, a->call.callee);
     IRValue **args = NULL;
     if (a->call.length > 0) {
       args = gccalloc((size_t)a->call.length, sizeof(IRValue *));
