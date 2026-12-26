@@ -53,6 +53,10 @@ static const char *irOpName(IROpcode op) {
   case IR_UNBIND: return "unbind";
   case IR_MARK_PUB: return "mark_pub";
   case IR_CAST: return "cast";
+  case IR_TRY_START: return "try_start";
+  case IR_TRY_END: return "try_end";
+  case IR_TRY_CATCH: return "try_catch";
+  case IR_AWAIT: return "await";
   default: return "?";
   }
 }
@@ -251,6 +255,26 @@ static void irDisasmInstruction(IRInstruction *i, int pc) {
   case IR_MARK_PUB:
     printf("mark_pub ");
     irPrintValue(i->data.mark_pub.target);
+    break;
+
+  case IR_TRY_START:
+    printf("try -> %s", irBlockName(i->data.try_start.target));
+    break;
+
+  case IR_TRY_END:
+    printf("try_end");
+    break;
+
+  case IR_TRY_CATCH:
+    printf("catch");
+    if (i->data.try_catch.name) printf("(%s)", i->data.try_catch.name);
+    break;
+
+  case IR_AWAIT:
+    irPrintValue(i->result);
+    printf(" <- await(");
+    irPrintValue(i->data.unary.value);
+    printf(")");
     break;
 
   case IR_JUMP:

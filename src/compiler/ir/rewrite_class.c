@@ -303,11 +303,50 @@ void buildClassScan(IRBuilder *b, Node *node, int programRoot) {
         classScanThisFields(b, node, node->ast[mid].function.body, ci, 0);
     }
   }
+  /* Daftarkan layout struct/class ke analyzer agar sizeof(Type) dapat
+   * dihitung sebagai konstanta saat rewrite (tanpa IR_INTERP) dan hasilnya
+   * sama dengan interpreter. Field tanpa tipe (hasil inference class)
+   * dianggap "unknown" (ukuran pointer). */
+  for (int i = 0; i < b->classCount; i++) {
+    ClassInfo *ci = b->classes[i];
+    if (!ci || ci->isClass) continue;
+    struct StructField *fields = ci->fieldCount > 0
+                                     ? gccalloc((size_t)ci->fieldCount, sizeof(*fields))
+                                     : NULL;
+    for (int f = 0; f < ci->fieldCount; f++) {
+      fields[f].name = ci->fields[f].name;
+      fields[f].type = ci->fields[f].type ? ci->fields[f].type : "unknown";
+    }
+    analyzerDeclareStruct(ci->name, fields, ci->fieldCount);
+    if (fields) gcfree(fields);
+  }
+  for (int i = 0; i < b->classCount; i++) {
+    ClassInfo *ci = b->classes[i];
+    if (!ci || !ci->isClass) continue;
+    struct StructField *fields = ci->fieldCount > 0
+                                     ? gccalloc((size_t)ci->fieldCount, sizeof(*fields))
+                                     : NULL;
+    for (int f = 0; f < ci->fieldCount; f++) {
+      fields[f].name = ci->fields[f].name;
+      fields[f].type = ci->fields[f].type ? ci->fields[f].type : "unknown";
+    }
+    if (ci->parent)
+      analyzerDeclareClassExt(ci->name, fields, ci->fieldCount, ci->parent);
+    else
+      analyzerDeclareClass(ci->name, fields, ci->fieldCount);
+    if (fields) gcfree(fields);
+  }
 }
 
-/* Tipe struct/class yang dikenal di-lower menjadi check object (tag). */
+/* Nama tipe untuk IR_CHECK. Struct/class terdaftar menjadi check object
+ * (tag): `Point` -> "object". Bentuk array `T[]` TIDAK dipetakan: handle
+ * mc/mcc TIDAK bisa mengadopsi elemen "object" (tidak ada ukuran
+ * elemen), jadi `Point[]` harus tetap memberi memoryHandleTypeCheck nama
+ * struct aslinya. */
 const char *irTypeCheckName(IRBuilder *b, const char *typeName) {
   if (!b || !typeName) return typeName;
+  size_t len = strlen(typeName);
+  if (len >= 2 && typeName[len - 2] == '[' && typeName[len - 1] == ']') return typeName;
   if (classLookup(b, typeName)) return "object";
   return typeName;
 }
@@ -492,7 +531,7 @@ static void classBuildMethod(IRBuilder *b, Node *node, ClassInfo *ci, ClassMetho
 
   for (int i = 0; i < fa->function.paramLength; i++) {
     int pid = fa->function.params[i];
-    const char *pname = irParamName(node, pid);
+    const char *pname = annotationParamName(node, pid);
     if (!pname) continue;
     IRValue *p = irParam(nullType(), pname);
     scopeBind(b, pname, p);
@@ -506,11 +545,8 @@ static void classBuildMethod(IRBuilder *b, Node *node, ClassInfo *ci, ClassMetho
       fn->param_const = cflags;
       fn->param_count = slot + 1;
     }
-    /* Catat tipe parameter class/struct untuk resolusi method call. */
-    if (pid >= 0 && pid < node->length && node->ast[pid].type == NODE_ANNOTATION) {
-      const char *tname = annotationTypeName(b, node->ast[pid].annotation.type);
-      if (tname && classLookup(b, tname)) scopeSetType(b, pname, tname);
-    }
+    /* Cek entry + catat tipe parameter (class/struct untuk resolusi method). */
+    irCheckTypedParam(b, node, pid, pname, p);
   }
 
   buildStatementValue(b, fa->function.body);
@@ -715,7 +751,7 @@ bool buildMemberCall(IRBuilder *b, Node *node, int id, const AstNode *a, IRValue
       IRValue *recv;
       if (superCall) recv = classThisValue(b);
       else recv = buildNode(b, objId);
-      if (argc != m->userParams) return false;
+      if (argc > m->userParams) return false;
       IRValue **args = NULL;
       if (argc > 0) {
         args = gccalloc((size_t)argc, sizeof(*args));

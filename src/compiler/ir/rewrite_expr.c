@@ -24,11 +24,103 @@ static bool isHostBuiltinName(const char *name) {
       "domMove", "domOff", "domFocus", "domScrollIntoView",
       "domBatchBegin", "domBatchEnd", "netFetch", "netAbort", "navPush",
       "navReplace", "navCurrent", "domValue",
+      /* Metode string/array yang diturunkan di lowerWasmMethodCall. */
+      "strSlice", "strLower", "strUpper", "strTrim", "strContains",
+      "strStartsWith", "strEndsWith", "arrPush", "arrPop",
+      /* Builtin murni backend WASM (len/isNull/toNumber/type): jangan
+       * di-prefix saat modul lokal di-inline. */
+      "len", "isNull", "toNumber", "type",
   };
   if (!name) return false;
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
     if (!strcmp(names[i], name)) return true;
   return false;
+}
+
+/* Turunkan method call string/array ke builtin host murni untuk target
+ * WASM. Backend WASM tidak bisa menjalankan IR_INTERP, jadi `s.slice(a,b)`,
+ * `s.lower()`, `arr.push(x)`, `arr.pop()` dipetakan ke helper wasm (lihat
+ * codegen/src/wasm: H_STR_*, H_ARR_*). Mengembalikan true bila panggilan
+ * sudah diturunkan; nama/arity lain tetap jatuh ke jalur lama. */
+static bool lowerWasmMethodCall(IRBuilder *b, Node *node, const AstNode *a,
+                                AstNode *calleeNode, IRValue **out) {
+  if (!rewriteWasmStdlibEnabled()) return false;
+  const char *m = nodeName(node, calleeNode->member.member);
+  if (!m) return false;
+  size_t argc = a->call.length;
+
+  if (!strcmp(m, "slice")) {
+    if (argc < 1 || argc > 2) return false;
+    IRValue *recv = buildNode(b, calleeNode->member.object);
+    IRValue **args = gccalloc(3, sizeof(IRValue *));
+    if (!args) return false;
+    args[0] = recv;
+    args[1] = buildNode(b, a->call.args[0]);
+    args[2] = argc > 1 ? buildNode(b, a->call.args[1]) : irNull(nullType());
+    IRValue *res = irTemp(nullType());
+    irEmit(b->block,
+           irCall(res, irFunctionValue(nullType(), "strSlice"), args, 3));
+    *out = res;
+    return true;
+  }
+
+  const char *helper = NULL;
+  size_t want = 0;
+  bool variadic = false;
+  if (!strcmp(m, "lower")) {
+    helper = "strLower";
+  } else if (!strcmp(m, "upper")) {
+    helper = "strUpper";
+  } else if (!strcmp(m, "trim")) {
+    helper = "strTrim";
+  } else if (!strcmp(m, "contains")) {
+    helper = "strContains";
+    want = 1;
+  } else if (!strcmp(m, "startsWith")) {
+    helper = "strStartsWith";
+    want = 1;
+  } else if (!strcmp(m, "endsWith")) {
+    helper = "strEndsWith";
+    want = 1;
+  } else if (!strcmp(m, "push")) {
+    helper = "arrPush";
+    variadic = true;
+  } else if (!strcmp(m, "pop")) {
+    helper = "arrPop";
+  } else {
+    return false;
+  }
+  if (!variadic && argc != want) return false;
+
+  IRValue *recv = buildNode(b, calleeNode->member.object);
+  if (variadic) {
+    /* push(a, b, ...): satu helper per argumen, hasil dirantai. */
+    if (argc == 0) {
+      *out = recv;
+      return true;
+    }
+    for (size_t i = 0; i < argc; i++) {
+      IRValue **args = gccalloc(2, sizeof(IRValue *));
+      if (!args) return false;
+      args[0] = recv;
+      args[1] = buildNode(b, a->call.args[i]);
+      IRValue *res = irTemp(nullType());
+      irEmit(b->block, irCall(res, irFunctionValue(nullType(), helper), args, 2));
+      recv = res;
+    }
+    *out = recv;
+    return true;
+  }
+
+  IRValue **args = gccalloc(want + 1, sizeof(IRValue *));
+  if (!args) return false;
+  args[0] = recv;
+  for (size_t i = 0; i < want; i++) args[i + 1] = buildNode(b, a->call.args[i]);
+  IRValue *res = irTemp(nullType());
+  irEmit(b->block,
+         irCall(res, irFunctionValue(nullType(), helper), args, want + 1));
+  *out = res;
+  return true;
 }
 
 /* Kumpulkan segmen rantai pipe nested-kiri (parseBinary) menjadi
@@ -97,6 +189,36 @@ static void tryLowerClosure(IRBuilder *b, Node *node, const AstNode *a, int id) 
   b->closureCaptured = false;
 }
 
+/* sizeof(TypeName) — nama tipe dari argumen AST (identifier/literal,
+ * `T[]` sebagai NODE_SUBSCRIPT kosong, atau NODE_ARRAY_TYPE). */
+static bool sizeofTypeArgName(Node *node, int argId, char *buffer, size_t capacity) {
+  if (!node || argId < 0 || argId >= node->length || !buffer || capacity == 0) return false;
+  AstNode *arg = &node->ast[argId];
+  if (arg->type == NODE_SUBSCRIPT && arg->subscript.index < 0) {
+    AstNode *base = &node->ast[arg->subscript.posId];
+    const char *baseName = base->type == NODE_IDENTIFIER   ? base->identifier.name
+                           : base->type == NODE_LITERAL_ID ? base->string.value
+                                                           : NULL;
+    if (!baseName) return false;
+    int written = snprintf(buffer, capacity, "%s[]", baseName);
+    return written > 0 && (size_t)written < capacity;
+  }
+  return formatAstTypeName(node, argId, buffer, capacity);
+}
+
+/* Lower sizeof(Type) menjadi konstanta jika ukuran tipe dikenal (scalar,
+ * struct/class terdaftar, atau T[]). sizeof(handle) tetap fallback
+ * IR_INTERP karena ukurannya baru diketahui saat runtime. */
+static bool buildSizeofValue(IRBuilder *b, Node *node, const AstNode *a, IRValue **out) {
+  if (!b || !node || !a || a->type != NODE_CALL || a->call.length != 1) return false;
+  char typeName[256];
+  if (!sizeofTypeArgName(node, a->call.args[0], typeName, sizeof(typeName))) return false;
+  int size = 0;
+  if (!rupaMemorySizeOf(typeName, &size)) return false;
+  *out = irNumber(size, numberType());
+  return true;
+}
+
 IRValue *buildNode(IRBuilder *b, int id) {
   if (id < 0 || !b->astRef || id >= b->astRef->length) return irNull(NULL);
 
@@ -142,11 +264,10 @@ IRValue *buildNode(IRBuilder *b, int id) {
 
   case NODE_BINARY: {
     const char *opStr = a->binary.op ? a->binary.op : "";
-    IRValue *l = buildNode(b, a->binary.left);
-    IRValue *r = buildNode(b, a->binary.right);
 
     /* Unary NOT direpresentasikan sebagai binary `!` dengan right < 0. */
     if (!strcmp(opStr, "!") && a->binary.right < 0) {
+      IRValue *l = buildNode(b, a->binary.left);
       IRValue *res = irTemp(boolType());
       irEmit(b->block, irUnary(IR_NOT, res, l));
       return res;
@@ -154,8 +275,11 @@ IRValue *buildNode(IRBuilder *b, int id) {
 
     /* && / || diturunkan menjadi branch + blok (short-circuit).
      * Konvensi phi-less: res di-store default dulu, lalu dijalankan
-     * store kedua di jalur yang dipilih. */
+     * store kedua di jalur yang dipilih. Operand kanan HARUS dibangun
+     * di rhsBlock, bukan sebelumnya, agar efek samping dan indeksnya
+     * tidak dievaluasi saat kiri sudah menentukan hasil. */
     if (!strcmp(opStr, "&&") || !strcmp(opStr, "||")) {
+      IRValue *l = buildNode(b, a->binary.left);
       IRBlock *rhsBlock = newBlock(b, "log.rhs");
       IRBlock *endBlock = newBlock(b, "log.end");
       IRValue *res = irTemp(boolType());
@@ -170,6 +294,7 @@ IRValue *buildNode(IRBuilder *b, int id) {
         irEmit(b->block, irBranch(l, endBlock, rhsBlock));
 
       b->block = rhsBlock;
+      IRValue *r = buildNode(b, a->binary.right);
       IRValue *notR = irTemp(boolType());
       irEmit(b->block, irUnary(IR_NOT, notR, r));
       IRValue *rTruthy = irTemp(boolType());
@@ -181,6 +306,8 @@ IRValue *buildNode(IRBuilder *b, int id) {
       return res;
     }
 
+    IRValue *l = buildNode(b, a->binary.left);
+    IRValue *r = buildNode(b, a->binary.right);
     IROpcode op = opcodeFor(opStr);
     if (op == IR_NOP) return irNull(NULL);
     return emitBinary(b, op, l, r);
@@ -243,6 +370,12 @@ IRValue *buildNode(IRBuilder *b, int id) {
                              : (calleeNode->type == NODE_LITERAL_ID) ? calleeNode->string.value
                                                                      : NULL;
     bool isSizeof = calleeName && !strcmp(calleeName, "sizeof");
+    /* sizeof(Type) dengan tipe dikenal = konstanta; sizeof(handle) atau
+     * aritas lain tetap lewat jalur interpreter di bawah. */
+    if (isSizeof) {
+      IRValue *sv = NULL;
+      if (buildSizeofValue(b, node, a, &sv)) return cacheOp(b, id, sv);
+    }
     /* new/del — type-driven memory: arg pertama `new` nama tipe, tak
      * bisa dievaluasi sebagai ekspresi. Trampoline ke interpretCall. */
     bool isMemory = calleeName && (!strcmp(calleeName, "new") || !strcmp(calleeName, "del"));
@@ -253,6 +386,10 @@ IRValue *buildNode(IRBuilder *b, int id) {
       if (buildNewValue(b, node, id, a, &nv)) return cacheOp(b, id, nv);
     }
     if (calleeNode->type == NODE_MEMBER) {
+      /* Metode string/array: turunkan ke builtin host murni (WASM). */
+      IRValue *msRes = NULL;
+      if (lowerWasmMethodCall(b, node, a, calleeNode, &msRes))
+        return cacheOp(b, id, msRes);
       /* Namespace modul WASM (`dom.text(...)`): panggil langsung fungsi
        * hasil inline modul, tanpa object perantara. */
       int objId = calleeNode->member.object;
@@ -522,12 +659,24 @@ IRValue *buildNode(IRBuilder *b, int id) {
     return res;
   }
 
-  case NODE_ASYNC:
   case NODE_AWAIT: {
-    /* async/await di posisi ekspresi (RHS assignment, argumen, return):
-     * implementasi runtime penuh ada di interpreter (event loop + handle),
-     * jadi trampoline dengan result temp — sama seperti statement-nya di
-     * buildStatement, tetapi nilainya dipakai, bukan dibuang. */
+    /* Plain await turun ke IR murni: buka handle {status,data,error}.
+     * Bentuk beropsi (loader/timeout) tetap trampoline interpreter. */
+    if (a->await.loader < 0 && a->await.timeout < 0) {
+      IRValue *inner = buildNode(b, a->await.expression);
+      IRValue *res = irTemp(nullType());
+      irEmit(b->block, irAwait(res, inner ? inner : irNull(nullType())));
+      return cacheOp(b, id, res);
+    }
+    IRInstruction *in = irInterp(id, nullType());
+    IRValue *res = in->result;
+    irEmit(b->block, in);
+    return cacheOp(b, id, res);
+  }
+
+  case NODE_ASYNC: {
+    /* Legacy `async expr -> {...}` butuh event loop/loader + timeout;
+     * tetap trampoline interpreter. */
     IRInstruction *in = irInterp(id, nullType());
     IRValue *res = in->result;
     irEmit(b->block, in);

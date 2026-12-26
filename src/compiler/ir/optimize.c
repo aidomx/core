@@ -100,6 +100,8 @@ static bool usesValue(IRInstruction *i, IRValue *v) {
     return i->data.strslot_set.pointer == v || i->data.strslot_set.value == v;
   case IR_CAST:
     return i->data.cast.value == v;
+  case IR_AWAIT:
+    return i->data.unary.value == v;
   case IR_PROBE_ABSENT:
     return i->data.probe.target == v;
   case IR_UNBIND:

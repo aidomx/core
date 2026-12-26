@@ -5,12 +5,12 @@
  * test_wasm.c — differential test backend WASM (`rupa test wasm`)
  *
  * Setiap file top-level di tests/wasm/ di-compile lewat
- * `--target wasm32` (Track B) dan, bila clang ada, `--target wasm32-c`
- * (Track A). Module .wasm dijalankan dengan wasmtime; stdout dan exit
- * code dibandingkan dengan jalur interpreter (`run()`).
+ * `--target wasm32` (Track B) dan, bila compiler Track A tersedia, `--target wasm32-c`
+ * (Track A). Module .wasm dijalankan dengan wasmtime atau Node WASI; stdout
+ * dan exit code dibandingkan dengan jalur interpreter (`run()`).
  *
- * File dengan penanda `wasm: expect-fail` (mis. tests/wasm/unsupported.rp)
- * wajib gagal compile di kedua track dan tidak boleh menulis output.
+ * `wasm: expect-fail` wajib gagal compile di kedua track.
+ * `wasm: track-a-only` dilewati Track B dan diuji diferensial pada Track A.
  * ================================================================ */
 
 static int wasmCaptureTo(const char *cmd, const char *outPath) {
@@ -54,7 +54,10 @@ static int wasmCompile(const char *path, const char *target, const char *output)
 /* Jalankan module .wasm dengan wasmtime, tangkap stdout + exit code. */
 static int wasmRunTime(const char *wasmPath, const char *outPath) {
   char cmd[2048];
-  snprintf(cmd, sizeof(cmd), "wasmtime run '%s'", wasmPath);
+  if (system("wasmtime --version > /dev/null 2>&1") == 0)
+    snprintf(cmd, sizeof(cmd), "wasmtime run '%s'", wasmPath);
+  else
+    snprintf(cmd, sizeof(cmd), "node tests/wasm/run_wasm.mjs '%s'", wasmPath);
   return wasmCaptureTo(cmd, outPath);
 }
 
@@ -66,8 +69,9 @@ static bool wasmHasMarker(const char *path, const char *marker) {
   return hit;
 }
 
-static bool wasmClangAvailable(void) {
-  return system("clang --version > /dev/null 2>&1") == 0;
+static bool wasmTrackAAvailable(void) {
+  const char *cc = getenv("RUPA_WASM_CC");
+  return (cc && *cc) || system("clang --version > /dev/null 2>&1") == 0;
 }
 
 int testWasm(const char *paths[], int length) {
@@ -77,16 +81,18 @@ int testWasm(const char *paths[], int length) {
   }
 
   bool haveWasmtime = system("wasmtime --version > /dev/null 2>&1") == 0;
-  bool haveClang = wasmClangAvailable();
-  if (!haveWasmtime) {
+  bool haveNode = system("node --version > /dev/null 2>&1") == 0;
+  bool haveRuntime = haveWasmtime || haveNode;
+  bool haveTrackA = wasmTrackAAvailable();
+  if (!haveRuntime) {
     fprintf(stderr,
-            "wasm test: wasmtime tidak ditemukan di PATH; differential gagal\n");
+            "wasm test: butuh wasmtime atau Node.js untuk menjalankan WASM\n");
     return 1;
   }
 
   int passed = 0, failed = 0;
-  printf("> WASM differential tests (Track B%s)\n",
-         haveClang ? " + Track A" : "");
+  printf("> WASM differential tests (Track B%s, %s)\n",
+         haveTrackA ? " + Track A" : "", haveWasmtime ? "wasmtime" : "Node WASI");
 
   for (int i = 0; i < length; i++) {
     const char *path = paths[i];
@@ -109,7 +115,7 @@ int testWasm(const char *paths[], int length) {
       int statusC = 0;
       bool okB = statusB != 0 && access(wasmB, F_OK) != 0;
       bool okC = true;
-      if (haveClang) {
+      if (haveTrackA) {
         statusC = wasmCompile(path, "wasm32-c", wasmC);
         okC = statusC != 0 && access(wasmC, F_OK) != 0;
       }
@@ -142,10 +148,29 @@ int testWasm(const char *paths[], int length) {
       continue;
     }
 
-    if (!haveWasmtime) {
-      printf("SKIP | %s (wasmtime tidak ditemukan)\n", path);
-      free(interpText);
-      unlink(interpOut);
+    if (wasmHasMarker(path, "wasm: track-a-only")) {
+      if (!haveTrackA) {
+        printf("SKIP | %s (Track A compiler tidak ditemukan)\n", path);
+        free(interpText);
+        unlink(interpOut);
+        continue;
+      }
+      int statusC = wasmCompile(path, "wasm32-c", wasmC);
+      bool trackAOk = statusC == 0 && access(wasmC, F_OK) == 0;
+      if (trackAOk) {
+        int runC = wasmRunTime(wasmC, outC);
+        char *textC = wasmReadFile(outC);
+        trackAOk = textC && strcmp(textC, interpText) == 0 && runC == interpStatus;
+        if (!trackAOk)
+          printf("FAIL | %s (Track A berbeda: interpreter status=%d [%s], Track A status=%d [%s])\n",
+                 path, interpStatus, interpText, runC, textC ? textC : "(null)");
+        free(textC);
+      } else {
+        printf("FAIL | %s (Track A compile gagal, status=%d)\n", path, statusC);
+      }
+      if (trackAOk) { printf("PASS | %s (Track A-only)\n", path); passed++; }
+      else failed++;
+      unlink(wasmC); unlink(outC); free(interpText); unlink(interpOut);
       continue;
     }
 
@@ -169,7 +194,7 @@ int testWasm(const char *paths[], int length) {
     unlink(outB);
 
     /* 3. Track A (bila clang tersedia). */
-    if (ok && haveClang) {
+    if (ok && haveTrackA) {
       int statusC = wasmCompile(path, "wasm32-c", wasmC);
       if (statusC != 0 || access(wasmC, F_OK) != 0) {
         printf("FAIL | %s (Track A compile gagal, status=%d)\n", path, statusC);

@@ -1,11 +1,13 @@
 #include <rupa.h>
 
-InterpreterResult interpretSubscript(Node *node, AstNode *ast, RuntimeEnv *env,
-                                     Error *error) {
+InterpreterResult interpretSubscriptEx(Node *node, AstNode *ast, RuntimeEnv *env,
+                                       Error *error, RuntimeValue *targetOut,
+                                       RuntimeValue *indexOut) {
   if (!node || !ast || ast->type != NODE_SUBSCRIPT) return resultNormal(valueNull());
 
   InterpreterResult target = interpretNode(node, ast->subscript.posId, env, error);
   if (target.flow != FLOW_NORMAL) return target;
+  if (targetOut) *targetOut = target.value;
 
   /* VALUE_PTR (handle new T()) — baca elemen via registry v2. */
   bool ptrHandled = false;
@@ -16,6 +18,7 @@ InterpreterResult interpretSubscript(Node *node, AstNode *ast, RuntimeEnv *env,
 
   InterpreterResult index = interpretNode(node, ast->subscript.index, env, error);
   if (index.flow != FLOW_NORMAL) return index;
+  if (indexOut) *indexOut = index.value;
 
   /* String indexing: "abc"[1] -> "b" */
   if (target.value.type == VALUE_STRING) {
@@ -105,4 +108,9 @@ InterpreterResult interpretSubscript(Node *node, AstNode *ast, RuntimeEnv *env,
   }
 
   return resultNormal(target.value.as.array.items[i]);
+}
+
+InterpreterResult interpretSubscript(Node *node, AstNode *ast, RuntimeEnv *env,
+                                     Error *error) {
+  return interpretSubscriptEx(node, ast, env, error, NULL, NULL);
 }

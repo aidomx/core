@@ -117,6 +117,10 @@ void scopePop(IRBuilder *b);
 
 /* Namespace import modul stdlib WASM (`import dom from rupa.dom`):
  * cari fungsi ekspor `alias.member`. */
+/* Target WASM aktif? Dipakai untuk menurunkan metode string/array ke helper
+ * host murni (bukan IR_INTERP yang tidak didukung backend WASM). */
+bool rewriteWasmStdlibEnabled(void);
+
 bool moduleNamespaceLookup(IRBuilder *b, const char *alias, const char *member,
                            const char **funcOut);
 
@@ -136,6 +140,11 @@ IRValue *newLocal(IRBuilder *b, const char *name);
 IRBlock *newBlock(IRBuilder *b, const char *prefix);
 IRValue *slotValue(IRValue *slot);
 const char *annotationTypeName(IRBuilder *b, int typeId);
+
+/* Entry param beranotasi (x: T): validasi T yang dikenal + catat tipe
+ * di scope map. `paramValue` harus sudah di-bind via scopeBind. */
+void irCheckTypedParam(IRBuilder *b, Node *node, int paramId, const char *pname,
+                       IRValue *paramValue);
 
 /* ==================== rewrite_flow.c ==================== */
 

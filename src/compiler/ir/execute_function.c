@@ -39,6 +39,18 @@ static bool writeBinaryResult(IRMachine *frame, IRInstruction *i, RuntimeValue v
   return false;
 }
 
+/* Error di body try: pertahankan sementara agar IR_TRY_CATCH bisa mengikat
+ * pesannya, bersihkan halt, arahkan eksekusi ke catch. IR_TRY_CATCH lalu
+ * menghapus error tertangkap dari daftar. */
+static bool frameTryRecover(IRMachine *frame, IRBlock **next) {
+  if (!frame || !next || frame->tryDepth <= 0) return false;
+  int top = frame->tryDepth - 1;
+  frame->halt = false;
+  if (frame->haltLink) *frame->haltLink = false;
+  *next = frame->tryStack[top].catchBlock;
+  return true;
+}
+
 /* Eksekusi satu IRFunction: frame env baru, param di-bind by name,
  * lalu jalan blok demi blok mengikuti terminator. */
 RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int argc) {
@@ -47,24 +59,25 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
 
   IRMachine frame;
   machineInit(&frame, m->module, local, m->error, m->astRef);
+  frame.tryDepth = 0;
   /* Berbagi halt flag dengan mesin root agar nested call ikut berhenti. */
   frame.haltLink = m->haltLink ? m->haltLink : &m->halt;
 
   int bound = argc < (int)fn->param_count ? argc : (int)fn->param_count;
-  for (int i = 0; i < bound; i++) {
+  for (int i = 0; i < (int)fn->param_count; i++) {
     IRValue *param = fn->params[i];
+    if (!param || !param->data.name) continue;
+    RuntimeValue value = i < bound ? args[i] : valueNull();
     bool isConst = fn->param_const && fn->param_const[i];
-    if (param && param->data.name) {
-      if (param->canon) {
-        if (isConst)
-          semSetConstCanon(local, param->canon, param->nameHash, args[i]);
-        else
-          semSetCanon(local, param->canon, param->nameHash, args[i]);
-      } else if (isConst) {
-        semSetConst(local, param->data.name, args[i]);
-      } else {
-        semSet(local, param->data.name, args[i]);
-      }
+    if (param->canon) {
+      if (isConst)
+        semSetConstCanon(local, param->canon, param->nameHash, value);
+      else
+        semSetCanon(local, param->canon, param->nameHash, value);
+    } else if (isConst) {
+      semSetConst(local, param->data.name, value);
+    } else {
+      semSet(local, param->data.name, value);
     }
   }
 
@@ -157,6 +170,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
                                                 .row = row,
                                                 .type = ERR_TYPE_MISMATCH});
             }
+            if (frameTryRecover(&frame, &next)) break;
             machineHalt(&frame);
             machineFree(&frame);
             return valueNull();
@@ -185,6 +199,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
               out = evalBinaryValue(i->op, l, r);
           }
           if (!writeBinaryResult(&frame, i, out)) {
+            if (frameTryRecover(&frame, &next)) break;
             machineFree(&frame);
             return valueNull();
           }
@@ -203,6 +218,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
           RuntimeValue out = evalBinaryValue(i->op, machineGetFast(&frame, i->data.binary.left),
                                              machineGetFast(&frame, i->data.binary.right));
           if (!writeBinaryResult(&frame, i, out)) {
+            if (frameTryRecover(&frame, &next)) break;
             machineFree(&frame);
             return valueNull();
           }
@@ -245,6 +261,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
                                                     .line = 0,
                                                     .row = 0,
                                                     .type = ERR_UNDEFINED_VAR});
+                  if (frameTryRecover(&frame, &next)) break;
                   machineHalt(&frame);
                   machineFree(&frame);
                   return valueNull();
@@ -282,6 +299,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
                                                 .type = ERR_UNDEFINED_VAR});
               /* Member enum tidak ada = fatal: berhenti eksekusi,
                * selaras IR_CHECK (error sudah ditambahkan). */
+              if (frameTryRecover(&frame, &next)) break;
               machineHalt(&frame);
               machineFree(&frame);
               return valueNull();
@@ -337,6 +355,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
            * check + two-way sync ke ref via objectMemberWrite. */
           if (objectIsInstance(obj) && i->data.member_set.member) {
             if (!objectMemberWrite(obj, i->data.member_set.member, val, frame.env, frame.error)) {
+              if (frameTryRecover(&frame, &next)) break;
               machineHalt(&frame);
               machineFree(&frame);
               return valueNull();
@@ -358,6 +377,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
                                               .line = 0,
                                               .row = 0,
                                               .type = ERR_TYPE_MISMATCH});
+            if (frameTryRecover(&frame, &next)) break;
             machineHalt(&frame);
             machineFree(&frame);
             return valueNull();
@@ -489,6 +509,9 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
         }
         if (arr.type == VALUE_OBJECT && idx.type == VALUE_STRING && idx.as.string) {
           valueObjectSet(&arr, idx.as.string, val);
+          /* Object kosong mendapat anchor di salinan lokal — tulis balik
+           * ke operand agar key baru terlihat di pemiliknya. */
+          machineSetFast(&frame, i->data.index_set.array, arr);
           break;
         }
         if (arr.type == VALUE_ARRAY && idx.type == VALUE_NUMBER) {
@@ -547,6 +570,7 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
         if (i->result) machineSetFast(&frame, i->result, r.value);
         /* FLOW_ERROR (type check gagal) menghentikan fungsi ini. */
         if (r.flow == FLOW_ERROR) {
+          if (frameTryRecover(&frame, &next)) break;
           machineHalt(&frame);
           machineFree(&frame);
           return valueNull();
@@ -564,21 +588,39 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
           AstNode *vn = &m->astRef->ast[i->data.check.nodeId];
           setRuntimeErrorLocation(vn->line, vn->row);
         }
+        /* Param opsional: argumen yang tidak diberikan diikat ke null dan
+         * tidak divalidasi terhadap anotasi. Nama tipe tak dikenal tetap
+         * ditolak. */
+        if (!i->data.check.funcName && i->data.check.value &&
+            i->data.check.value->kind == IR_VALUE_PARAM) {
+          int paramIndex = -1;
+          for (int p = 0; p < (int)fn->param_count; p++)
+            if (fn->params[p] == i->data.check.value) {
+              paramIndex = p;
+              break;
+            }
+          if (paramIndex >= argc && analyzerIsKnownType(i->data.check.type)) {
+            break;
+          }
+        }
         if (i->data.check.funcName) {
           /* Return-type contract: pesan error presisi dengan nama fungsi
            * (analyzerCheckReturnType). */
           if (!analyzerCheckReturnType(i->data.check.funcName, i->data.check.type, v, m->error)) {
+            if (frameTryRecover(&frame, &next)) break;
             machineHalt(&frame);
             machineFree(&frame);
             return valueNull();
           }
         } else if (v.type == VALUE_PTR) {
           if (!memoryHandleTypeCheck(v, i->data.check.type, m->error)) {
+            if (frameTryRecover(&frame, &next)) break;
             machineHalt(&frame);
             machineFree(&frame);
             return valueNull();
           }
         } else if (!analyzerCheckType(i->data.check.type, v, m->error)) {
+          if (frameTryRecover(&frame, &next)) break;
           machineHalt(&frame);
           machineFree(&frame);
           return valueNull(); /* bailing out — error sudah ditambahkan */
@@ -588,6 +630,54 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
          * Append ke tail shared object: terlihat di binding tujuan. */
         if (v.type == VALUE_OBJECT && objectIsInstance(v) && analyzerFindStruct(i->data.check.type))
           valueObjectSet(&v, "__type", valueString(i->data.check.type));
+        break;
+      }
+      case IR_AWAIT: {
+        RuntimeValue v = machineGetFast(&frame, i->data.unary.value);
+        RuntimeValue out = v;
+        if (v.type == VALUE_OBJECT) {
+          RuntimeValue st = valueNull();
+          if (valueObjectGet(v, "status", &st) && st.type == VALUE_STRING && st.as.string) {
+            if (!strcmp(st.as.string, "ERROR")) {
+              out = valueNull();
+              valueObjectGet(v, "error", &out);
+            } else if (!strcmp(st.as.string, "SUCCESS") || !strcmp(st.as.string, "AWAIT")) {
+              out = valueNull();
+              valueObjectGet(v, "data", &out);
+            }
+          }
+        }
+        if (i->result) machineSetFast(&frame, i->result, out);
+        break;
+      }
+      case IR_TRY_START:
+        /* Catat snapshot daftar error + blok catch tujuan. */
+        if (frame.tryDepth < IR_TRY_DEPTH_MAX) {
+          frame.tryStack[frame.tryDepth].catchBlock = i->data.try_start.target;
+          frame.tryStack[frame.tryDepth].errSize = frame.error ? frame.error->size : 0;
+          frame.tryDepth++;
+        }
+        break;
+      case IR_TRY_END:
+        break;
+      case IR_TRY_CATCH: {
+        /* Pesan error body (bila ada) menjadi nilai variabel catch;
+         * error itu dipotong dari daftar agar tidak dilaporkan lagi. */
+        const char *message = "Error";
+        if (frame.tryDepth > 0) {
+          int top = frame.tryDepth - 1;
+          if (frame.error && frame.error->size > frame.tryStack[top].errSize) {
+            ErrorInfo *info = &frame.error->info[frame.tryStack[top].errSize];
+            if (info->message)
+              message = info->message;
+            else if (info->code)
+              message = info->code;
+            frame.error->size = frame.tryStack[top].errSize;
+          }
+          frame.tryDepth--;
+        }
+        if (i->data.try_catch.name)
+          semSet(frame.env, i->data.try_catch.name, valueString(message));
         break;
       }
       case IR_RETURN: {
@@ -627,6 +717,13 @@ RuntimeValue execFunction(IRMachine *m, IRFunction *fn, RuntimeValue *args, int 
       default:
         break;
       }
+
+      /* Error di dalam body try (termasuk berasal dari callee atau
+       * instruksi yang menambah error tanpa halt): lompat ke blok catch. */
+      if (!next && frame.tryDepth > 0 &&
+          ((frame.error && frame.error->size > frame.tryStack[frame.tryDepth - 1].errSize) ||
+           machineHaltedFast(&frame)))
+        frameTryRecover(&frame, &next);
 
       if (next) break; /* terminator mengakhiri blok */
     }

@@ -582,6 +582,10 @@ int run(const char *paths[], int length) {
   IRModule *cachedIr = NULL;
   profileStart = activeProfile ? profileNow() : 0.0;
   bool pipelineHit = pipelineCacheGet(index, &node, &cachedIr);
+  /* Backend WASM rewrite mengaktifkan adapter `rupa.*`, sehingga IR-nya
+   * berbeda dari IR native yang disimpan di pipeline cache. Pertahankan
+   * cache AST, tetapi bangun ulang IR khusus untuk tiap compile WASM. */
+  if (backend == BACKEND_WASM || backend == BACKEND_WASM_C) cachedIr = NULL;
   if (activeProfile) profileAdd(&activeProfile->cache, profileStart);
   if (activeProfile) activeProfile->cacheHit = pipelineHit;
 
@@ -679,7 +683,7 @@ int run(const char *paths[], int length) {
       IRModule *ir = createIR();
 
       profileStart = activeProfile ? profileNow() : 0.0;
-      rewriteSetWasmStdlib(backend == BACKEND_WASM);
+      rewriteSetWasmStdlib(backend == BACKEND_WASM || backend == BACKEND_WASM_C);
       bool rewritten = ir && rewrite(node, -1, ir);
       rewriteSetWasmStdlib(false);
       if (!rewritten) {
@@ -698,7 +702,10 @@ int run(const char *paths[], int length) {
 
       if (activeProfile) profileAdd(&activeProfile->rewrite, profileStart);
       cachedIr = ir;
-      pipelineCachePut(index, node, cachedIr);
+      if (backend == BACKEND_C)
+        pipelineCachePut(index, node, cachedIr);
+      else if (!pipelineHit)
+        pipelineCachePut(index, node, NULL);
     }
 
     if (compile) {

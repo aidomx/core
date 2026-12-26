@@ -58,21 +58,13 @@ static InterpreterResult serveCallFunction(RuntimeValue callee, RuntimeValue *ar
 
   int count = argc < function->paramLength ? argc : function->paramLength;
   for (int i = 0; i < count; i++) {
-    int id = function->params[i];
-    const char *name = NULL;
-    if (id >= 0 && id < function->node->length) {
-      AstNode *ast = &function->node->ast[id];
-      if (ast->type == NODE_IDENTIFIER)
-        name = ast->identifier.name;
-      else if (ast->type == NODE_LITERAL_ID)
-        name = ast->string.value;
-      else if (ast->type == NODE_ANNOTATION && ast->annotation.name >= 0 &&
-               ast->annotation.name < function->node->length &&
-               function->node->ast[ast->annotation.name].type == NODE_IDENTIFIER)
-        name = function->node->ast[ast->annotation.name].identifier.name;
-    }
-    if (name) semSet(local, name, args[i]);
+    bool isConst = function->paramConst && function->paramConst[i];
+    if (!bindTypedParam(local, function->node, function->params[i], args[i], isConst, error))
+      return resultFlow(FLOW_ERROR, valueNull());
   }
+  if (!bindMissingParams(local, function->node, function->params, function->paramLength,
+                         count, function->paramConst, error))
+    return resultFlow(FLOW_ERROR, valueNull());
 
   InterpreterResult result =
       interpretNode(function->node, function->body, local, error);

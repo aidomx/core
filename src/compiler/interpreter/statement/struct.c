@@ -1,19 +1,5 @@
 #include <rupa.h>
 
-/* Nama parameter dari AST param node (IDENTIFIER / ANNOTATION). */
-static const char *paramName(Node *node, int id) {
-  if (!node || id < 0 || id >= node->length) return NULL;
-  AstNode *ast = &node->ast[id];
-  if (ast->type == NODE_IDENTIFIER) return ast->identifier.name;
-  if (ast->type == NODE_LITERAL_ID) return ast->string.value;
-  if (ast->type == NODE_ANNOTATION) {
-    int name = ast->annotation.name;
-    if (name >= 0 && name < node->length && node->ast[name].type == NODE_IDENTIFIER)
-      return node->ast[name].identifier.name;
-  }
-  return NULL;
-}
-
 /* Body struct direpresentasikan sebagai block berisi NODE_ANNOTATION
  * (name: type). Ekstrak pasangan (nama, tipe) dari block itu. */
 static int extractFields(Node *node, int bodyId, struct StructField **out) {
@@ -292,8 +278,8 @@ void classRunConstructExt(Node *node, RuntimeValue instance, RuntimeEnv *env,
   if (!allowInput && ctor.as.function->paramLength > 0 &&
       ctor.as.function->params) {
     for (int pi = 0; pi < ctor.as.function->paramLength && pi < 8; pi++) {
-      const char *pn = paramName(ctor.as.function->node,
-                                 ctor.as.function->params[pi]);
+      const char *pn = annotationParamName(ctor.as.function->node,
+                                           ctor.as.function->params[pi]);
       if (pn && !strcmp(pn, "input"))
         return; /* butuh input program — jangan jalan saat deklarasi. */
     }
@@ -324,9 +310,13 @@ void classRunConstructExt(Node *node, RuntimeValue instance, RuntimeEnv *env,
   }
   if (fn->paramLength > 0 && fn->params) {
     for (int pi = 0; pi < fn->paramLength && pi < 8; pi++) {
-      const char *pname = paramName(fn->node, fn->params[pi]);
-      if (pname && !strcmp(pname, "input"))
-        semSet(local, pname, inputCreateObject());
+      const char *pname = annotationParamName(fn->node, fn->params[pi]);
+      if (pname && !strcmp(pname, "input")) {
+        bool isConst = fn->paramConst && fn->paramConst[pi];
+        if (!bindTypedParam(local, fn->node, fn->params[pi], inputCreateObject(), isConst,
+                            error))
+          return;
+      }
     }
   }
 
@@ -336,10 +326,13 @@ void classRunConstructExt(Node *node, RuntimeValue instance, RuntimeEnv *env,
    * (args.length == 0) — bukan ReferenceError. Param `input` di-skip:
    * sudah di-bind object Input di atas (atau sengaja tak di-bind). */
   if (fn->paramLength > 0 && fn->params) {
-    const char *pname = paramName(fn->node, fn->params[0]);
-    if (pname && strcmp(pname, "input") != 0)
-      semSet(local, pname,
-             args.type == VALUE_NULL ? valueArray(NULL, 0) : args);
+    const char *pname = annotationParamName(fn->node, fn->params[0]);
+    if (pname && strcmp(pname, "input") != 0) {
+      bool isConst = fn->paramConst && fn->paramConst[0];
+      RuntimeValue av = args.type == VALUE_NULL ? valueArray(NULL, 0) : args;
+      if (!bindTypedParam(local, fn->node, fn->params[0], av, isConst, error))
+        return;
+    }
   }
 
   InterpreterResult r = interpretNode(fn->node, fn->body, local, error);
@@ -607,10 +600,12 @@ void classRunLifecycle(Node *node, RuntimeValue instance, RuntimeEnv *env,
   if (!local) return;
   semSet(local, "this", instance);
   if (fn->paramLength > 0 && fn->params) {
-    const char *pname = paramName(fn->node, fn->params[0]);
-    if (pname)
-      semSet(local, pname,
-             args.type == VALUE_NULL ? valueArray(NULL, 0) : args);
+    const char *pname = annotationParamName(fn->node, fn->params[0]);
+    if (pname) {
+      bool isConst = fn->paramConst && fn->paramConst[0];
+      RuntimeValue av = args.type == VALUE_NULL ? valueArray(NULL, 0) : args;
+      if (!bindTypedParam(local, fn->node, fn->params[0], av, isConst, error)) return;
+    }
   }
   InterpreterResult r = interpretNode(fn->node, fn->body, local, error);
   interpretCheckReturn(fn, r, error);

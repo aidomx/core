@@ -287,6 +287,30 @@ IRInstruction *irCall(IRValue *result, IRValue *callee, IRValue **args, size_t c
   return i;
 }
 
+/* Try/catch: TRY_START menyimpan blok catch tujuan, TRY_CATCH membawa
+ * nama variabel penerima pesan error. */
+IRInstruction *irTryStart(IRBlock *catch_block) {
+  IRInstruction *i = newInstruction(IR_TRY_START);
+  if (i) i->data.try_start.target = catch_block;
+  return i;
+}
+
+IRInstruction *irTryEnd(void) { return newInstruction(IR_TRY_END); }
+
+IRInstruction *irTryCatch(const char *name) {
+  IRInstruction *i = newInstruction(IR_TRY_CATCH);
+  if (i && name) i->data.try_catch.name = gcdup(name);
+  return i;
+}
+
+IRInstruction *irAwait(IRValue *result, IRValue *value) {
+  IRInstruction *i = newInstruction(IR_AWAIT);
+  if (!i) return NULL;
+  i->result = result;
+  i->data.unary.value = value;
+  return i;
+}
+
 IRInstruction *irInterp(int nodeId, IRType *resultType) {
   /* Payload dibawa lewat call.count (node id AST); tanpa callee/args.
    * Trampoline ke interpretNode untuk node yang butuh runtime penuh. */
@@ -405,6 +429,9 @@ void irInstructionFree(IRInstruction *instruction) {
     break;
   case IR_CALL:
     gcfree(instruction->data.call.args);
+    break;
+  case IR_TRY_CATCH:
+    gcfree(instruction->data.try_catch.name);
     break;
   default:
     break;

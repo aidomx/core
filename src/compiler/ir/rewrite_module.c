@@ -30,6 +30,11 @@ typedef struct ModuleCacheEntry {
   bool built;
   ModuleExport *exports;
   int count;
+  /* Export hasil `export * from ./file` (langsung atau di dalam namespace). */
+  ModuleExport *extras;
+  int extraCount;
+  /* Nama namespace bila modul mendefinisikan `namespace N { ... }`. */
+  char *nsAlias;
 } ModuleCacheEntry;
 
 typedef struct ModuleName {
@@ -59,6 +64,7 @@ struct ModuleState {
 static _Thread_local bool g_wasmStdlib = false;
 
 void rewriteSetWasmStdlib(bool enabled) { g_wasmStdlib = enabled; }
+bool rewriteWasmStdlibEnabled(void) { return g_wasmStdlib; }
 
 static bool moduleFileExists(const char *path);
 static bool moduleStartsWith(const char *s, const char *p);
@@ -364,10 +370,18 @@ static bool moduleComputeExportNames(Node *node, int root, ModuleName *all, int 
     if (id < 0 || id >= node->length) continue;
     AstNode *a = &node->ast[id];
     if (a->type != NODE_MOD) continue;
-    if (a->mod.type == NamespaceDecl) return false;
+    if (a->mod.type == NamespaceDecl) {
+      /* namespace/re-export hanya di-inline untuk target WASM; IR
+       * interpreter tetap memakai trampoline AST. */
+      if (!g_wasmStdlib) return false;
+      continue;
+    }
     if (a->mod.type != ExportDecl) continue;
     if (a->mod.policyCount > 0) return false;
-    if (a->mod.source && a->mod.source[0]) return false; /* re-export */
+    if (a->mod.source && a->mod.source[0]) {
+      if (!g_wasmStdlib) return false;
+      continue; /* re-export: saat inline */
+    }
     if (a->mod.entryCount == 0) continue;
     hasExportDecl = true;
     for (int k = 0; k < a->mod.entryCount; k++) {
@@ -475,6 +489,90 @@ static bool moduleEnsureWrapper(IRBuilder *b, const char *wrapperName, const cha
 }
 
 /* Inline modul: bangun body modul di scope terpisah + cache export. */
+static ModuleCacheEntry *moduleInline(IRBuilder *b, const char *path, Node *modNode);
+static bool moduleLookupExport(ModuleCacheEntry *ce, const char *name, ModuleExport **out);
+
+static void moduleExtraAdd(ModuleCacheEntry *ce, const ModuleExport *src) {
+  for (int i = 0; i < ce->extraCount; i++)
+    if (!strcmp(ce->extras[i].name, src->name)) return;
+  ce->extras = gcrealloc(ce->extras, sizeof(ModuleExport) * (size_t)(ce->extraCount + 1));
+  ModuleExport *dst = &ce->extras[ce->extraCount++];
+  *dst = *src;
+  dst->name = gcstrdup(src->name);
+  if (src->funcName) dst->funcName = gcstrdup(src->funcName);
+}
+
+/* Inline satu deklarasi re-export `export * from ./child` (atau `export a
+ * from ./child`) dan salin export child ke daftar export modul ini. Return
+ * false bila target/fiturnya di luar subset. */
+static bool moduleInlineReexportOne(IRBuilder *b, AstNode *decl, const char *path,
+                                    ModuleCacheEntry *ce) {
+  const char *source = decl->mod.source;
+  if (!source || !source[0]) return false;
+  if (!(moduleStartsWith(source, "./") || moduleStartsWith(source, "../") ||
+        source[0] == '/'))
+    return false;
+  char childPath[PATH_MAX * 2];
+  if (!moduleResolvePath(source, path, childPath, sizeof(childPath))) return false;
+  Node *childNode = moduleParseFile(childPath);
+  if (!childNode) return false;
+  ModuleCacheEntry *child = moduleInline(b, childPath, childNode);
+  if (!child) return false;
+  if (decl->mod.entryCount == 0) {
+    for (int k = 0; k < child->count; k++) moduleExtraAdd(ce, &child->exports[k]);
+    return true;
+  }
+  for (int i = 0; i < decl->mod.entryCount; i++) {
+    AstModEntry *e = &decl->mod.entries[i];
+    if (e->type == MOD_WILD) {
+      for (int k = 0; k < child->count; k++) moduleExtraAdd(ce, &child->exports[k]);
+    } else if (e->type == MOD_ID && e->name) {
+      ModuleExport *me = NULL;
+      if (!moduleLookupExport(child, e->name, &me)) return false;
+      moduleExtraAdd(ce, me);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* `export * from ./x` tingkat modul atau `namespace N { export ... }`. */
+static bool moduleInlineReexports(IRBuilder *b, Node *modNode, AstNode *modAst,
+                                  const char *path, ModuleCacheEntry *ce) {
+  if (!b || !modNode || !modAst || !ce) return false;
+  if (modAst->mod.type == NamespaceDecl) {
+    const char *ns = modAst->mod.source;
+    if (ns && ns[0] && !ce->nsAlias) ce->nsAlias = gcstrdup(ns);
+    int body = modAst->mod.body;
+    if (body < 0 || body >= modNode->length) return false;
+    AstNode *blk = &modNode->ast[body];
+    if (blk->type != NODE_BLOCK) return false;
+    bool ok = true;
+    for (int i = 0; i < blk->block.length; i++) {
+      int sid = blk->block.statements[i];
+      if (sid < 0 || sid >= modNode->length) continue;
+      AstNode *st = &modNode->ast[sid];
+      if (st->type != NODE_MOD || st->mod.type != ExportDecl) {
+        ok = false;
+        break;
+      }
+      if (st->mod.policyCount > 0) {
+        ok = false;
+        break;
+      }
+      if (st->mod.source && st->mod.source[0] &&
+          !moduleInlineReexportOne(b, st, path, ce)) {
+        ok = false;
+        break;
+      }
+      /* export lokal di dalam namespace: nama-nama sudah ikut exportNames */
+    }
+    return ok;
+  }
+  return moduleInlineReexportOne(b, modAst, path, ce);
+}
+
 static ModuleCacheEntry *moduleInline(IRBuilder *b, const char *path, Node *modNode) {
   ModuleState *ms = moduleStateOf(b);
   ModuleCacheEntry *ce = moduleCacheFind(ms, path);
@@ -559,7 +657,17 @@ static ModuleCacheEntry *moduleInline(IRBuilder *b, const char *path, Node *modN
     if (id < 0 || id >= modNode->length) continue;
     AstNode *a = &modNode->ast[id];
     if (a->type == NODE_MOD) {
-      if (a->mod.type == ExportDecl) continue; /* export lokal = metadata */
+      if (a->mod.type == ExportDecl) {
+        /* export lokal = metadata; re-export = inline child module */
+        if (a->mod.source && a->mod.source[0] &&
+            !moduleInlineReexports(b, modNode, a, path, ce))
+          ok = false;
+        continue;
+      }
+      if (a->mod.type == NamespaceDecl) {
+        if (!moduleInlineReexports(b, modNode, a, path, ce)) ok = false;
+        continue;
+      }
       if (!buildModuleDecl(b, modNode, a, id)) ok = false;
     } else {
       buildStatementValue(b, id);
@@ -606,6 +714,19 @@ static ModuleCacheEntry *moduleInline(IRBuilder *b, const char *path, Node *modN
         me->kind = 1;
         me->valueSlot = slot;
       }
+      exportCount++;
+    }
+    /* Export hasil re-export (`export * from ./child`). */
+    for (int i = 0; ok && i < ce->extraCount; i++) {
+      ModuleExport *src = &ce->extras[i];
+      bool dup = false;
+      for (int k = 0; k < exportCount; k++)
+        if (!strcmp(exports[k].name, src->name)) dup = true;
+      if (dup) continue;
+      exports = gcrealloc(exports, sizeof(ModuleExport) * (size_t)(exportCount + 1));
+      exports[exportCount] = *src;
+      exports[exportCount].name = gcstrdup(src->name);
+      if (src->funcName) exports[exportCount].funcName = gcstrdup(src->funcName);
       exportCount++;
     }
   }
@@ -663,15 +784,25 @@ bool buildModuleDecl(IRBuilder *b, Node *node, const AstNode *a, int id) {
     if (!moduleResolvePath(source, b->sourcePath, path, sizeof(path))) return false;
   } else {
     /* Stdlib `rupa.*` hanya saat target WASM: pakai adapter
-     * `rupamod/<pkg>/wasm.rp` yang seluruh isinya memanggil builtin host
-     * (dom*, dst.) sehingga IR murni. */
-    if (!g_wasmStdlib || !moduleResolveWasmShim(source, path, sizeof(path))) return false;
+     * `rupamod/<pkg>/wasm.rp` yang isinya diturunkan ke IR murni dan/atau
+     * memanggil builtin host. */
+    if (!g_wasmStdlib) return false;
+    if (!strcmp(source, "rupa") && a->mod.entryCount == 1 &&
+        a->mod.entries[0].type == MOD_ID && a->mod.entries[0].name) {
+      char shimSource[512];
+      snprintf(shimSource, sizeof(shimSource), "rupa.%s", a->mod.entries[0].name);
+      if (!moduleResolveWasmShim(shimSource, path, sizeof(path))) return false;
+    } else if (!moduleResolveWasmShim(source, path, sizeof(path))) {
+      return false;
+    }
     wasmShim = true;
   }
   for (int i = 0; i < a->mod.entryCount; i++) {
     AstModEntry *e = &a->mod.entries[i];
     if (e->childrens) return false;
-    if (wasmShim && e->type == MOD_WILD) {
+    if (e->type == MOD_WILD) {
+      /* `import * as m from ./mod` (wildcard namespace) juga untuk modul
+       * lokal bila ada alias; tanpa alias tidak ada nama binding. */
       if (!e->key) return false;
       continue;
     }
@@ -684,8 +815,10 @@ bool buildModuleDecl(IRBuilder *b, Node *node, const AstNode *a, int id) {
   Node *parsed = NULL;
   if (ce && ce->built) {
     /* sudah di-inline sebelumnya; langsung pakai export cache */
-    if (wasmShim && a->mod.entryCount == 1 && a->mod.entries[0].type == MOD_ID &&
-        !moduleLookupExport(ce, a->mod.entries[0].name, NULL))
+    if (a->mod.entryCount == 1 && a->mod.entries[0].type == MOD_ID &&
+        !moduleLookupExport(ce, a->mod.entries[0].name, NULL) &&
+        (wasmShim || (ce->nsAlias &&
+                      !strcmp(ce->nsAlias, a->mod.entries[0].name))))
       nsImport = true;
   } else {
     if (moduleIsLoading(ms, path)) return false;
@@ -700,6 +833,7 @@ bool buildModuleDecl(IRBuilder *b, Node *node, const AstNode *a, int id) {
     if (!moduleComputeExportNames(parsed, root, all, allCount, &ex)) return false;
     bool hasWildcard = a->mod.entryCount == 1 && a->mod.entries[0].type == MOD_WILD;
     if (hasWildcard) {
+      if (!g_wasmStdlib) return false;
       nsImport = true;
     } else if (wasmShim && a->mod.entryCount == 1 && a->mod.entries[0].type == MOD_ID &&
                !exportListHas(&ex, a->mod.entries[0].name)) {
@@ -708,10 +842,6 @@ bool buildModuleDecl(IRBuilder *b, Node *node, const AstNode *a, int id) {
     for (int i = 0; i < a->mod.entryCount; i++) {
       if (nsImport) break;
       const char *want = a->mod.entries[i].name;
-      bool found = false;
-      for (int k = 0; k < ex.count; k++)
-        if (!strcmp(ex.names[k], want)) found = true;
-      if (!found) return false;
       for (int k = 0; k < allCount; k++)
         if (!strcmp(all[k].name, want)) {
           if (all[k].kind == 2) return false;
@@ -720,6 +850,12 @@ bool buildModuleDecl(IRBuilder *b, Node *node, const AstNode *a, int id) {
     }
     ce = moduleInline(b, path, parsed);
     if (!ce) return false;
+    /* Nama dari re-export baru diketahui setelah inline; bila import tunggal
+     * cocok dengan nama namespace modul, pakai binding namespace. */
+    if (!nsImport && a->mod.entryCount == 1 && a->mod.entries[0].type == MOD_ID &&
+        !moduleLookupExport(ce, a->mod.entries[0].name, NULL) && ce->nsAlias &&
+        !strcmp(ce->nsAlias, a->mod.entries[0].name))
+      nsImport = true;
   }
 
   if (nsImport) {

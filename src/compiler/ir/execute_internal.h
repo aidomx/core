@@ -46,6 +46,15 @@ typedef struct IRMachine {
    * berhenti. */
   bool halt;
   bool *haltLink;
+  /* Handler try aktif di frame ini (IR_TRY_START push, IR_TRY_CATCH pop).
+   * errSize = ukuran daftar error sebelum body; error di atas ambang ini
+   * dianggap error body dan dilompati ke catchBlock. */
+#define IR_TRY_DEPTH_MAX 16
+  int tryDepth;
+  struct {
+    IRBlock *catchBlock;
+    int errSize;
+  } tryStack[IR_TRY_DEPTH_MAX];
 } IRMachine;
 
 /* ==================== execute_machine.c ==================== */

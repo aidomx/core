@@ -17,19 +17,6 @@ static bool isPrivateName(RuntimeEnv *env, const char *name) {
   return false;
 }
 
-static const char *paramName(Node *node, int id) {
-  if (!node || id < 0 || id >= node->length) return NULL;
-  AstNode *ast = &node->ast[id];
-  if (ast->type == NODE_IDENTIFIER) return ast->identifier.name;
-  if (ast->type == NODE_LITERAL_ID) return ast->string.value;
-  if (ast->type == NODE_ANNOTATION) {
-    int name = ast->annotation.name;
-    if (name >= 0 && name < node->length && node->ast[name].type == NODE_IDENTIFIER)
-      return node->ast[name].identifier.name;
-  }
-  return NULL;
-}
-
 static const char *calleeName(Node *node, int id) {
   if (!node || id < 0 || id >= node->length) return NULL;
   AstNode *ast = &node->ast[id];
@@ -171,7 +158,8 @@ static InterpreterResult arrayBuiltinCall(Node *node, AstNode *ast, RuntimeEnv *
 
   *handled = true;
 
-  InterpreterResult base = interpretNode(node, calleeAst->member.object, env, error);
+  InterpreterWriteBack baseWb;
+  InterpreterResult base = interpretLValue(node, calleeAst->member.object, env, error, &baseWb);
   if (base.flow != FLOW_NORMAL) return base;
 
   if (base.value.type != VALUE_ARRAY) {
@@ -273,17 +261,9 @@ static InterpreterResult arrayBuiltinCall(Node *node, AstNode *ast, RuntimeEnv *
     }
   }
 
-  /* Write the mutated array back to its variable. */
-  int baseId = calleeAst->member.object;
-  if (baseId >= 0 && baseId < node->length) {
-    AstNode *baseAst = &node->ast[baseId];
-    const char *baseName = NULL;
-    if (baseAst->type == NODE_IDENTIFIER)
-      baseName = baseAst->identifier.name;
-    else if (baseAst->type == NODE_LITERAL_ID)
-      baseName = baseAst->string.value;
-    if (baseName) semSet(env, baseName, arr);
-  }
+  /* Write the mutated array back to its owner (variabel, field object, atau
+   * elemen array) karena buffer/panjang array disalin by value. */
+  interpretLValueStore(node, calleeAst->member.object, arr, &baseWb, env, error);
 
   return ret;
 }
@@ -358,6 +338,25 @@ InterpreterResult interpretCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
   bool handled = false;
   InterpreterResult builtin = arrayBuiltinCall(node, ast, env, error, &handled);
   if (handled) return builtin;
+
+  AstNode *calleeAst = &node->ast[ast->call.callee];
+  if (calleeAst->type == NODE_IDENTIFIER) {
+    const char *name = calleeAst->identifier.name;
+    RuntimeValue binding;
+    if (name && !semGet(env, name, &binding) && !isPrivateName(env, name)) {
+      if (error) {
+        static char message[256];
+        snprintf(message, sizeof(message),
+                 "'%s' is not a function and cannot be called", name);
+        addError(error, (ErrorInfo){.code = "TypeError",
+                                    .message = message,
+                                    .line = 0,
+                                    .row = 0,
+                                    .type = ERR_INVALID_CALL});
+      }
+      return resultFlow(FLOW_ERROR, valueNull());
+    }
+  }
 
   InterpreterResult callee = interpretNode(node, ast->call.callee, env, error);
   if (callee.flow != FLOW_NORMAL) return callee;
@@ -445,14 +444,14 @@ InterpreterResult interpretCall(Node *node, AstNode *ast, RuntimeEnv *env, Error
   for (int i = 0; i < count; i++) {
     InterpreterResult arg = interpretNode(node, ast->call.args[i], env, error);
     if (arg.flow != FLOW_NORMAL) return arg;
-    const char *name = paramName(function->node, function->params[i]);
-    if (name) {
-      if (function->paramConst && function->paramConst[i])
-        semSetConst(local, name, arg.value);
-      else
-        semSet(local, name, arg.value);
-    }
+    bool isConst = function->paramConst && function->paramConst[i];
+    if (!bindTypedParam(local, function->node, function->params[i], arg.value, isConst,
+                        error))
+      return resultFlow(FLOW_ERROR, valueNull());
   }
+  if (!bindMissingParams(local, function->node, function->params, function->paramLength,
+                         count, function->paramConst, error))
+    return resultFlow(FLOW_ERROR, valueNull());
 
   /* this binding (design/new_class.txt langkah 2): member call pada
    * instance object (`Monster.method(...)`) mengikat `this` = object
@@ -572,14 +571,14 @@ InterpreterResult interpretCallValue(RuntimeValue fn, RuntimeValue *args, int ar
 
     int count = argc < function->paramLength ? argc : function->paramLength;
     for (int i = 0; i < count; i++) {
-      const char *name = paramName(function->node, function->params[i]);
-      if (name) {
-        if (function->paramConst && function->paramConst[i])
-          semSetConst(local, name, args[i]);
-        else
-          semSet(local, name, args[i]);
-      }
+      bool isConst = function->paramConst && function->paramConst[i];
+      if (!bindTypedParam(local, function->node, function->params[i], args[i], isConst,
+                          error))
+        return resultFlow(FLOW_ERROR, valueNull());
     }
+    if (!bindMissingParams(local, function->node, function->params, function->paramLength,
+                           count, function->paramConst, error))
+      return resultFlow(FLOW_ERROR, valueNull());
 
     int errBefore = error ? error->size : 0;
     InterpreterResult result =

@@ -40,7 +40,8 @@ static const char *memberName(Node *node, int id) {
   return NULL;
 }
 
-InterpreterResult interpretMember(Node *node, AstNode *ast, RuntimeEnv *env, Error *error) {
+InterpreterResult interpretMemberEx(Node *node, AstNode *ast, RuntimeEnv *env, Error *error,
+                                    RuntimeValue *baseOut, const char **keyOut) {
   if (!node || !ast || ast->type != NODE_MEMBER) return resultNormal(valueNull());
 
   /* super dispatch (design/new_class.txt langkah 3): `super.method(...)`
@@ -56,6 +57,8 @@ InterpreterResult interpretMember(Node *node, AstNode *ast, RuntimeEnv *env, Err
       RuntimeValue sp = valueNull();
       if (semGet(env, "super", &sp) && sp.type == VALUE_OBJECT) {
         const char *key = memberName(node, ast->member.member);
+        if (baseOut) *baseOut = sp;
+        if (keyOut) *keyOut = key;
         RuntimeValue val = valueNull();
         if (key && valueObjectGet(sp, key, &val))
           return resultNormal(val);
@@ -74,8 +77,10 @@ InterpreterResult interpretMember(Node *node, AstNode *ast, RuntimeEnv *env, Err
 
   InterpreterResult obj = interpretNode(node, ast->member.object, env, error);
   if (obj.flow != FLOW_NORMAL) return obj;
+  if (baseOut) *baseOut = obj.value;
 
   const char *key = memberName(node, ast->member.member);
+  if (keyOut) *keyOut = key;
 
   /* Struct handle ptr (C3): field access via layout offset. */
   if (obj.value.type == VALUE_PTR && obj.value.as.ptr && key) {
@@ -261,6 +266,75 @@ InterpreterResult interpretMember(Node *node, AstNode *ast, RuntimeEnv *env, Err
   return resultFlow(FLOW_ERROR, valueNull());
 }
 
+InterpreterResult interpretMember(Node *node, AstNode *ast, RuntimeEnv *env, Error *error) {
+  return interpretMemberEx(node, ast, env, error, NULL, NULL);
+}
+
+InterpreterResult interpretLValue(Node *node, int id, RuntimeEnv *env, Error *error,
+                                  InterpreterWriteBack *wb) {
+  if (wb) {
+    wb->parent = valueNull();
+    wb->index = valueNull();
+    wb->key = NULL;
+  }
+  if (!node || id < 0 || id >= node->length) return resultNormal(valueNull());
+  AstNode *a = &node->ast[id];
+  if (a->type == NODE_MEMBER)
+    return interpretMemberEx(node, a, env, error, wb ? &wb->parent : NULL,
+                             wb ? &wb->key : NULL);
+  if (a->type == NODE_SUBSCRIPT)
+    return interpretSubscriptEx(node, a, env, error, wb ? &wb->parent : NULL,
+                                wb ? &wb->index : NULL);
+  return interpretNode(node, id, env, error);
+}
+
+void interpretLValueStore(Node *node, int id, RuntimeValue value,
+                          const InterpreterWriteBack *wb, RuntimeEnv *env, Error *error) {
+  if (!node || id < 0 || id >= node->length) return;
+  AstNode *a = &node->ast[id];
+  if (a->type == NODE_IDENTIFIER || a->type == NODE_LITERAL_ID) {
+    const char *name = a->type == NODE_IDENTIFIER ? a->identifier.name : a->string.value;
+    if (name) {
+      /* Write-back ke binding yang benar-benar dibaca lvalue. Di dalam
+       * function, semGet menemukan binding parent; semSet env lokal akan
+       * membuat shadow sehingga mutasi array/object tidak terlihat di
+       * pemiliknya. Rebind biasa tetap lokal lewat semSet di statement. */
+      RuntimeBinding *b = semFind(env, name);
+      if (b)
+        b->value = value;
+      else
+        semSet(env, name, value);
+    }
+    return;
+  }
+  if (!wb) return;
+  if (a->type == NODE_MEMBER) {
+    if (!wb->key) return;
+    if (wb->parent.type == VALUE_OBJECT) {
+      RuntimeValue parent = wb->parent;
+      valueObjectSet(&parent, wb->key, value);
+    } else if (wb->parent.type == VALUE_PTR && wb->parent.as.ptr) {
+      bool fatal = false;
+      memoryMemberSet(wb->parent.as.ptr, wb->key, value, error, &fatal);
+    }
+    return;
+  }
+  if (a->type == NODE_SUBSCRIPT) {
+    if (wb->parent.type == VALUE_OBJECT && wb->index.type == VALUE_STRING &&
+        wb->index.as.string) {
+      RuntimeValue parent = wb->parent;
+      valueObjectSet(&parent, wb->index.as.string, value);
+    } else if (wb->parent.type == VALUE_ARRAY && wb->index.type == VALUE_NUMBER) {
+      int i = (int)wb->index.as.number;
+      if (i >= 0 && i < wb->parent.as.array.length)
+        wb->parent.as.array.items[i] = value;
+    } else if (wb->parent.type == VALUE_PTR) {
+      bool fatal = false;
+      memoryPtrSet(wb->parent, wb->index, value, error, &fatal);
+    }
+  }
+}
+
 /*
  * Member assignment: obj.field = value or arr[i] = value.
  *
@@ -280,7 +354,8 @@ InterpreterResult interpretMemberAssign(Node *node, AstNode *ast, RuntimeEnv *en
   /* --- Object member assignment: obj.field = value --- */
   if (target->type == NODE_MEMBER) {
     /* Resolve the base object (not the leaf member). */
-    InterpreterResult base = interpretNode(node, target->member.object, env, error);
+    InterpreterWriteBack baseWb;
+    InterpreterResult base = interpretLValue(node, target->member.object, env, error, &baseWb);
     if (base.flow != FLOW_NORMAL) return base;
 
     const char *key = memberName(node, target->member.member);
@@ -301,15 +376,7 @@ InterpreterResult interpretMemberAssign(Node *node, AstNode *ast, RuntimeEnv *en
       if (objectIsInstance(base.value) && key) {
         if (!objectMemberWrite(base.value, key, val.value, env, error))
           return resultFlow(FLOW_ERROR, valueNull());
-        if (target->member.object >= 0 && target->member.object < node->length) {
-          AstNode *baseAst = &node->ast[target->member.object];
-          const char *baseName = baseAst->type == NODE_IDENTIFIER
-                                     ? baseAst->identifier.name
-                                     : baseAst->type == NODE_LITERAL_ID
-                                           ? baseAst->string.value
-                                           : NULL;
-          if (baseName) semSet(env, baseName, base.value);
-        }
+        interpretLValueStore(node, target->member.object, base.value, &baseWb, env, error);
         return resultNormal(val.value);
       }
       /* Enum object bersifat konstanta — tulis field ditolak. */
@@ -337,17 +404,9 @@ InterpreterResult interpretMemberAssign(Node *node, AstNode *ast, RuntimeEnv *en
                                       .type = ERR_INTERNAL});
         return resultFlow(FLOW_ERROR, valueNull());
       }
-      /* Write the mutated object back to the environment so the
-       * assignment is visible to subsequent lookups. */
-      if (target->member.object >= 0 && target->member.object < node->length) {
-        AstNode *baseAst = &node->ast[target->member.object];
-        const char *baseName = NULL;
-        if (baseAst->type == NODE_IDENTIFIER)
-          baseName = baseAst->identifier.name;
-        else if (baseAst->type == NODE_LITERAL_ID)
-          baseName = baseAst->string.value;
-        if (baseName) semSet(env, baseName, base.value);
-      }
+      /* Write the mutated object back to its owner so the assignment
+       * is visible to subsequent lookups. */
+      interpretLValueStore(node, target->member.object, base.value, &baseWb, env, error);
       return resultNormal(val.value);
     }
 
@@ -364,7 +423,8 @@ InterpreterResult interpretMemberAssign(Node *node, AstNode *ast, RuntimeEnv *en
   }
   /* --- Object element assignment: obj["key"] = value --- */
   if (target->type == NODE_SUBSCRIPT) {
-    InterpreterResult base = interpretNode(node, target->subscript.posId, env, error);
+    InterpreterWriteBack baseWb;
+    InterpreterResult base = interpretLValue(node, target->subscript.posId, env, error, &baseWb);
     if (base.flow != FLOW_NORMAL) return base;
 
     if (base.value.type == VALUE_OBJECT) {
@@ -389,22 +449,15 @@ InterpreterResult interpretMemberAssign(Node *node, AstNode *ast, RuntimeEnv *en
         return resultFlow(FLOW_ERROR, valueNull());
       }
       /* Write the mutated object back (mirrors obj.field = v). */
-      if (target->subscript.posId >= 0 && target->subscript.posId < node->length) {
-        AstNode *baseAst = &node->ast[target->subscript.posId];
-        const char *baseName = NULL;
-        if (baseAst->type == NODE_IDENTIFIER)
-          baseName = baseAst->identifier.name;
-        else if (baseAst->type == NODE_LITERAL_ID)
-          baseName = baseAst->string.value;
-        if (baseName) semSet(env, baseName, base.value);
-      }
+      interpretLValueStore(node, target->subscript.posId, base.value, &baseWb, env, error);
       return resultNormal(val.value);
     }
   }
 
   /* --- Array element assignment: arr[i] = value --- */
   if (target->type == NODE_SUBSCRIPT) {
-    InterpreterResult base = interpretNode(node, target->subscript.posId, env, error);
+    InterpreterWriteBack baseWb;
+    InterpreterResult base = interpretLValue(node, target->subscript.posId, env, error, &baseWb);
     if (base.flow != FLOW_NORMAL) return base;
 
     /* VALUE_PTR (handle new T()) — tulis elemen via registry v2. */
@@ -476,16 +529,8 @@ InterpreterResult interpretMemberAssign(Node *node, AstNode *ast, RuntimeEnv *en
 
     base.value.as.array.items[i] = val.value;
 
-    /* Write the mutated array back. */
-    if (target->subscript.posId >= 0 && target->subscript.posId < node->length) {
-      AstNode *baseAst = &node->ast[target->subscript.posId];
-      const char *baseName = NULL;
-      if (baseAst->type == NODE_IDENTIFIER)
-        baseName = baseAst->identifier.name;
-      else if (baseAst->type == NODE_LITERAL_ID)
-        baseName = baseAst->string.value;
-      if (baseName) semSet(env, baseName, base.value);
-    }
+    /* Write the mutated array back (termasuk auto-grow via member). */
+    interpretLValueStore(node, target->subscript.posId, base.value, &baseWb, env, error);
     return resultNormal(val.value);
   }
 

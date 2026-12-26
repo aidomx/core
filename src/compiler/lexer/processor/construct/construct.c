@@ -245,6 +245,10 @@ int processConstruct(State *state, int start, int end, bool *waiting) {
          * NEWLINE to prevent the following statement being absorbed. */
         addDelim(state->tokens, '\n', NULL, state->input->line, p++);
         singleStatement = false;
+        /* Body `:` sudah selesai di newline ini. Reset expectValue agar
+         * newline berikutnya (mis. baris kosong) tidak menunggu value
+         * setelah `return` telanjang. */
+        expectValue = false;
         if (ctx) ctx->colon = 0;
         continue;
       }

@@ -201,3 +201,25 @@ const char *annotationTypeName(IRBuilder *b, int typeId) {
   return buffer;
 }
 
+void irCheckTypedParam(IRBuilder *b, Node *node, int paramId, const char *pname,
+                       IRValue *paramValue) {
+  if (!b || !node || !pname || !paramValue || paramId < 0 || paramId >= node->length)
+    return;
+  AstNode *pa = &node->ast[paramId];
+  if (pa->type != NODE_ANNOTATION || pa->annotation.type < 0) return;
+  const char *typeName = annotationTypeName(b, pa->annotation.type);
+  if (!typeName || !typeName[0]) return;
+  /* Tipe permissive (unknown + pseudo-type): tanpa cek runtime dan tanpa
+   * kontrak reassignment — backend WASM juga tidak punya helper check-nya. */
+  if (!strcmp(typeName, "unknown") || !strcmp(typeName, "Event") ||
+      !strcmp(typeName, "Input") || !strcmp(typeName, "promise"))
+    return;
+  /* Nama tipe lain TIDAK dilewati: IR_CHECK di entry memvalidasi nilai
+   * terhadap tipe (scalar, struct/class, array) dan menolak nama tak
+   * dikenal (mis. `any`) seperti jalur interpreter. */
+  analyzerSetErrorLocation(node, pa->annotation.type);
+  irEmit(b->block, irCheckAt(paramValue, irTypeCheckName(b, typeName),
+                             pa->annotation.type));
+  scopeSetType(b, pname, typeName);
+}
+

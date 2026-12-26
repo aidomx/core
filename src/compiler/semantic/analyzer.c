@@ -137,7 +137,10 @@ static bool isScalarType(const char *type) {
          !strcmp(type, "array") || !strcmp(type, "object") ||
          !strcmp(type, "null") || !strcmp(type, "function") ||
          !strcmp(type, "ptr") || !strcmp(type, "void") ||
-         !strcmp(type, "FILE") || !strcmp(type, "unknown");
+         !strcmp(type, "FILE") || !strcmp(type, "unknown") ||
+         /* Pseudo-type: dikenal tetapi tidak punya validator ketat. */
+         !strcmp(type, "Event") || !strcmp(type, "Input") ||
+         !strcmp(type, "promise");
 }
 
 /* Tipe selain scalar bawaan harus struct terdaftar — kalau tidak,
@@ -188,7 +191,11 @@ static bool matchesScalar(const char *type, RuntimeValue value) {
   /* unknown: tipe data tidak diketahui — menerima value apa pun
    * (termasuk null). Kontrak lemah, dipakai untuk args variadik. */
   if (!strcmp(type, "unknown")) return true;
-  return true; /* tipe tak dikenal: biarkan (behavior lama) */
+  /* Pseudo-type (Event/Input/promise): longgar, tidak dicek bentuknya. */
+  if (!strcmp(type, "Event") || !strcmp(type, "Input") ||
+      !strcmp(type, "promise"))
+    return true;
+  return false;
 }
 
 static bool checkTypeValue(const char *type, RuntimeValue value, Error *error,
@@ -375,7 +382,8 @@ static int scalarTypeSize(const char *type) {
   if (!strcmp(type, "ptr")) return (int)sizeof(void *);
   if (!strcmp(type, "array") || !strcmp(type, "object") ||
       !strcmp(type, "function") || !strcmp(type, "null") ||
-      !strcmp(type, "unknown"))
+      !strcmp(type, "unknown") || !strcmp(type, "Event") ||
+      !strcmp(type, "Input") || !strcmp(type, "promise"))
     return (int)sizeof(void *);
   return -1;
 }

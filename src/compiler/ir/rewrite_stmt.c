@@ -14,6 +14,24 @@
  * async) di-trampoline ke interpreter via IR_INTERP.
  * ============================================================ */
 
+/* Array/object disalin by value (array: items+length inline). Bila mutasi
+ * dilakukan pada hasil member/subscript temporer, tulis nilai baru kembali
+ * ke pemilik lvalue-nya. Identifier/literal sudah ditulis langsung oleh
+ * instruksi IR (slot/global). */
+static void buildStoreBack(IRBuilder *b, int targetId, IRValue *val) {
+  if (!b || !val || !b->astRef || targetId < 0 || targetId >= b->astRef->length) return;
+  AstNode *t = &b->astRef->ast[targetId];
+  if (t->type == NODE_MEMBER) {
+    IRValue *parent = buildNode(b, t->member.object);
+    const char *key = nodeName(b->astRef, t->member.member);
+    if (parent && key) irEmit(b->block, irMemberSet(parent, key, val));
+  } else if (t->type == NODE_SUBSCRIPT) {
+    IRValue *container = buildNode(b, t->subscript.posId);
+    IRValue *idx = buildNode(b, t->subscript.index);
+    if (container && idx) irEmit(b->block, irIndexSet(container, idx, val));
+  }
+}
+
 /* ==================== Program & fungsi ==================== */
 
 /* Statement top-level berupa call `main()` tanpa argumen? Dipakai
@@ -127,10 +145,12 @@ void buildFunctionDeclNamed(IRBuilder *b, Node *node, const AstNode *a, const ch
   b->scopes = NULL;
 
   for (int i = 0; i < a->function.paramLength; i++) {
-    /* Param bisa identifier polos atau anotasi (`a: string`); tanpa
-     * irParamName, param beranotasi hilang dari IRFunction (param_count
-     * 0) sehingga binary -o tidak pernah mengikat nilainya. */
-    const char *pname = irParamName(node, a->function.params[i]);
+    /* Param bisa identifier polos atau anotasi (`a: string`) — nama
+     * diekstrak dari kedua bentuk agar param tidak hilang dari
+     * IRFunction (param_count 0 di binary -o). Anotasi dikenal dicek
+     * di entry + dicatat sebagai kontrak reassignment. */
+    int pid = a->function.params[i];
+    const char *pname = annotationParamName(node, pid);
     if (!pname) continue;
     IRValue *p = irParam(nullType(), pname);
     scopeBind(b, pname, p);
@@ -144,6 +164,7 @@ void buildFunctionDeclNamed(IRBuilder *b, Node *node, const AstNode *a, const ch
       fn->param_const = cflags;
       fn->param_count = slot + 1;
     }
+    irCheckTypedParam(b, node, pid, pname, p);
   }
 
   /* Generator gula array: `yield` menambah ke array lokal; function
@@ -159,8 +180,11 @@ void buildFunctionDeclNamed(IRBuilder *b, Node *node, const AstNode *a, const ch
 
   buildStatementValue(b, a->function.body);
 
-  /* Pastikan blok terakhir selalu berakhir dengan return. */
-  if (b->block->last && b->block->last->op != IR_RETURN)
+  /* Pastikan blok terakhir selalu berakhir dengan return (termasuk blok
+   * kosong, mis. loop.end tanpa statement setelah loop). Tanpa ini backend
+   * WASM mengalirkan blok kosong ke blok berikutnya dalam urutan daftar
+   * (loop.step), sehingga loop berjalan terus. */
+  if (!b->block->last || b->block->last->op != IR_RETURN)
     irEmit(b->block, irReturn(yieldSlot ? yieldSlot : irNull(NULL)));
 
   b->function = savedFn;
@@ -180,6 +204,41 @@ void buildFunctionDeclNamed(IRBuilder *b, Node *node, const AstNode *a, const ch
 }
 
 /* ==================== Assign ==================== */
+
+/* Destructuring (rupadocs/res/syntax/destructuring.md) di-lower ke IR murni untuk
+ * pola tanpa `...rest`, `const`, dan `pub`: RHS dievaluasi sekali, tiap entry
+ * dibaca dengan index (array) atau key (object) lalu disimpan seperti assignment
+ * biasa. Item yang tidak ada jadi null (IR index/member get). Pola lain tetap
+ * trampolin ke interpreter. */
+static bool destructureLowerable(const struct AstDestructure *d) {
+  if (d->isConst || d->isPub) return false;
+  for (int i = 0; i < d->length; i++)
+    if (d->entries[i].rest) return false;
+  return true;
+}
+
+static void buildDestructure(IRBuilder *b, Node *node, const AstNode *a, int id) {
+  (void)node;
+  const struct AstDestructure *d = &a->asDestructure;
+  if (!destructureLowerable(d)) {
+    irEmit(b->block, irInterp(id, nullType()));
+    return;
+  }
+  IRValue *src = buildNode(b, d->value);
+  if (!src) return;
+  for (int i = 0; i < d->length; i++) {
+    const struct AstDestructureEntry *e = &d->entries[i];
+    if (!e->name || !*e->name) continue;
+    IRValue *item = irTemp(nullType());
+    if (d->isObject)
+      irEmit(b->block, irMemberGet(item, src, e->key ? e->key : e->name));
+    else
+      irEmit(b->block, irIndexGet(item, src, irNumber(e->index, nullType())));
+    IRValue *slot = scopeFind(b, e->name);
+    if (!slot) slot = newLocal(b, e->name);
+    irEmit(b->block, irStoreAt(slot, item, false, id));
+  }
+}
 
 void buildAssign(IRBuilder *b, Node *node, const AstNode *a, int id) {
   (void)node;
@@ -475,6 +534,32 @@ void buildReturn(IRBuilder *b, Node *node, const AstNode *a) {
   irEmit(b->block, irReturn(value));
 }
 
+/* Try/catch. Body dan handler jadi blok IR terpisah; error pertama di
+ * body melompat ke blok catch (backend memeriksa status error setelah
+ * instruksi yang bisa gagal). Variabel catch di-bind ke slot yang sudah
+ * ada bila namanya sudah dipakai di scope luar (sejajar semSet
+ * interpreter), kalau tidak slot lokal baru di scope handler. */
+static void buildTry(IRBuilder *b, Node *node, const AstNode *a) {
+  (void)node;
+  IRBlock *catchBlock = newBlock(b, "try.catch");
+  IRBlock *afterBlock = newBlock(b, "try.after");
+
+  irEmit(b->block, irTryStart(catchBlock));
+  if (a->asTry.body >= 0) buildBlock(b, a->asTry.body);
+  irEmit(b->block, irTryEnd());
+  irEmit(b->block, irJump(afterBlock));
+
+  b->block = catchBlock;
+  irEmit(b->block, irTryCatch(a->asTry.errorVar));
+  scopePush(b);
+  if (a->asTry.errorVar && !scopeFind(b, a->asTry.errorVar))
+    newLocal(b, a->asTry.errorVar);
+  if (a->asTry.handler >= 0) buildBlock(b, a->asTry.handler);
+  scopePop(b);
+  irEmit(b->block, irJump(afterBlock));
+  b->block = afterBlock;
+}
+
 void buildBlock(IRBuilder *b, int id) {
   if (id < 0 || id >= b->astRef->length) return;
   AstNode *a = &b->astRef->ast[id];
@@ -520,16 +605,10 @@ IRValue *buildStatementValue(IRBuilder *b, int id) {
     buildIf(b, node, a);
     return NULL;
   case NODE_TRY:
-    /* Try/catch butuh penanganan error runtime penuh (tangkap, potong
-     * daftar error, bind pesan ke variable catch) — ditrampolin ke
-     * interpreter seperti class/mod: payload call.count = AST node id. */
-    irEmit(b->block, irInterp(id, nullType()));
+    buildTry(b, node, a);
     return NULL;
   case NODE_DESTRUCTURE:
-    /* Destructuring butuh evaluasi nilai + binding per entry dengan
-     * semantik runtime penuh (const guard, rest, object key) —
-     * trampolin ke interpreter seperti try/case. */
-    irEmit(b->block, irInterp(id, nullType()));
+    buildDestructure(b, node, a, id);
     return NULL;
   case NODE_YIELD:
     /* yield menambah nilai ke array lokal generator; runtime penuh
@@ -577,9 +656,16 @@ IRValue *buildStatementValue(IRBuilder *b, int id) {
      * luar subset fallback IR_INTERP (error jelas di backend WASM). */
     if (!buildModuleDecl(b, node, a, id)) irEmit(b->block, irInterp(id, nullType()));
     return NULL;
-  case NODE_ASYNC:
   case NODE_AWAIT:
-    /* async/await butuh runtime penuh (event loop). */
+    /* Plain await menjadi IR_AWAIT; bentuk beropsi tetap interpreter. */
+    if (a->await.loader < 0 && a->await.timeout < 0) {
+      buildNode(b, id);
+      return NULL;
+    }
+    irEmit(b->block, irInterp(id, nullType()));
+    return NULL;
+  case NODE_ASYNC:
+    /* Legacy async expr butuh runtime penuh (event loop). */
     irEmit(b->block, irInterp(id, nullType()));
     return NULL;
   case NODE_MEMBER_ASSIGN: {
@@ -591,13 +677,17 @@ IRValue *buildStatementValue(IRBuilder *b, int id) {
     if (target->type == NODE_MEMBER) {
       IRValue *obj = buildNode(b, target->member.object);
       const char *key = nodeName(node, target->member.member);
-      if (obj && key) irEmit(b->block, irMemberSet(obj, key, value));
+      if (obj && key) {
+        irEmit(b->block, irMemberSet(obj, key, value));
+        buildStoreBack(b, target->member.object, obj);
+      }
       return NULL;
     }
     if (target->type == NODE_SUBSCRIPT) {
       IRValue *base = buildNode(b, target->subscript.posId);
       IRValue *idx = buildNode(b, target->subscript.index);
       irEmit(b->block, irIndexSet(base, idx, value));
+      buildStoreBack(b, target->subscript.posId, base);
       return NULL;
     }
     return NULL;

@@ -435,21 +435,14 @@ static RuntimeValue pageCallEntry(RuntimeValue fn, RuntimeValue self,
 
   int argc = function->paramLength < 2 ? function->paramLength : 2;
   for (int i = 0; i < argc; i++) {
-    int id = function->params[i];
-    const char *name = NULL;
-    if (id >= 0 && id < function->node->length) {
-      AstNode *ast = &function->node->ast[id];
-      if (ast->type == NODE_IDENTIFIER)
-        name = ast->identifier.name;
-      else if (ast->type == NODE_LITERAL_ID)
-        name = ast->string.value;
-      else if (ast->type == NODE_ANNOTATION && ast->annotation.name >= 0 &&
-               ast->annotation.name < function->node->length &&
-               function->node->ast[ast->annotation.name].type == NODE_IDENTIFIER)
-        name = function->node->ast[ast->annotation.name].identifier.name;
-    }
-    if (name) semSet(local, name, i == 0 ? req : res);
+    bool isConst = function->paramConst && function->paramConst[i];
+    if (!bindTypedParam(local, function->node, function->params[i],
+                        i == 0 ? req : res, isConst, error))
+      return valueNull();
   }
+  if (!bindMissingParams(local, function->node, function->params, function->paramLength,
+                         argc, function->paramConst, error))
+    return valueNull();
 
   InterpreterResult result = interpretNode(function->node, function->body, local, error);
   if (result.flow == FLOW_RETURN) {

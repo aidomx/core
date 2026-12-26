@@ -17,18 +17,9 @@ IRFunction *findFunction(IRModule *module, const char *name) {
   return NULL;
 }
 
-/* Nama parameter dari AST (sejajar paramName di function/call.c). */
+/* Nama parameter dari AST (delegasi ke helper annotation bersama). */
 const char *irParamName(Node *node, int id) {
-  if (!node || id < 0 || id >= node->length) return NULL;
-  AstNode *a = &node->ast[id];
-  if (a->type == NODE_IDENTIFIER) return a->identifier.name;
-  if (a->type == NODE_LITERAL_ID) return a->string.value;
-  if (a->type == NODE_ANNOTATION) {
-    int name = a->annotation.name;
-    if (name >= 0 && name < node->length && node->ast[name].type == NODE_IDENTIFIER)
-      return node->ast[name].identifier.name;
-  }
-  return NULL;
+  return annotationParamName(node, id);
 }
 
 RuntimeValue execCall(IRMachine *m, IRValue *callee, IRValue **args, size_t count) {
@@ -73,12 +64,17 @@ RuntimeValue execCall(IRMachine *m, IRValue *callee, IRValue **args, size_t coun
     int argc = (int)count;
     if (argc > function->paramLength) argc = function->paramLength;
     for (int i = 0; i < argc; i++) {
-      const char *pname = irParamName(function->node, function->params[i]);
-      if (!pname) continue;
-      if (function->paramConst && function->paramConst[i])
-        semSetConst(local, pname, machineGet(m, args[i]));
-      else
-        semSet(local, pname, machineGet(m, args[i]));
+      bool isConst = function->paramConst && function->paramConst[i];
+      if (!bindTypedParam(local, function->node, function->params[i],
+                          machineGet(m, args[i]), isConst, m->error)) {
+        machineHalt(m);
+        return valueNull();
+      }
+    }
+    if (!bindMissingParams(local, function->node, function->params, function->paramLength,
+                           argc, function->paramConst, m->error)) {
+      machineHalt(m);
+      return valueNull();
     }
     int errBefore = m->error ? m->error->size : 0;
     InterpreterResult r = interpretNode(function->node, function->body, local, m->error);

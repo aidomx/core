@@ -66,11 +66,7 @@ static InterpreterResult awaitRejectNative(int argc, RuntimeValue *argv, Runtime
 }
 
 static const char *awaitParamName(Node *node, int id) {
-  if (!node || id < 0 || id >= node->length) return NULL;
-  AstNode *ast = &node->ast[id];
-  if (ast->type == NODE_IDENTIFIER) return ast->identifier.name;
-  if (ast->type == NODE_LITERAL_ID) return ast->string.value;
-  return NULL;
+  return annotationParamName(node, id);
 }
 
 /* Panggil loader dengan `this = handle`. loaderNode: IDENTIFIER
@@ -100,14 +96,11 @@ static void awaitCallLoader(Node *node, int loaderNode, RuntimeEnv *env, Error *
     if (!local) return;
     semSet(local, "this", handle);
     for (int i = 0; i < fn->paramLength; i++) {
-      const char *pn = awaitParamName(fn->node, fn->params[i]);
-      if (!pn) continue;
-      if (i == 0)
-        semSet(local, pn, valueNativeFunction("resolve", awaitResolveNative, 1));
-      else if (i == 1)
-        semSet(local, pn, valueNativeFunction("reject", awaitRejectNative, 1));
-      else
-        semSet(local, pn, valueNull());
+      RuntimeValue v = i == 0   ? valueNativeFunction("resolve", awaitResolveNative, 1)
+                        : i == 1 ? valueNativeFunction("reject", awaitRejectNative, 1)
+                                 : valueNull();
+      bool isConst = fn->paramConst && fn->paramConst[i];
+      if (!bindTypedParam(local, fn->node, fn->params[i], v, isConst, error)) return;
     }
 
     AwaitOutcome *prev = g_awaitOutcome;
